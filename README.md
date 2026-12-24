@@ -1,0 +1,185 @@
+# ai-credit-hub-codearts2api
+
+把多个 AI 平台每天签到领到的积分 / 额度集中管起来，并以统一的 OpenAI 兼容接口对外提供；
+同时给 [codearts2api](https://github.com/zhuweiyou/codearts2api) 加上「智能签到」增强补丁（每天随机 3 个时段、下午 / 晚上只补失败渠道）。
+
+> 本仓库是**纯净版**：不含任何真实账号、Cookie、API Key、数据库、日志或内部部署数据；所有配置都在部署时通过环境变量或页面录入。
+
+## 这个仓库包含什么
+
+| 组件 | 来源 | 作用 |
+| --- | --- | --- |
+| **codearts2api 增强**（主力） | 上游 [codearts2api](https://github.com/zhuweiyou/codearts2api)（官方镜像 `ghcr.io/zhuweiyou/codearts2api:latest`）+ 本仓库 `codearts2api/patches/` | 多渠道账号池 + 本机 OpenAI 兼容网关。打上补丁后自动签到支持 1~3 个时刻、补签只补当天失败的渠道、`baizhi` 不再误触发 8 小时 429 |
+| **AI Credits Hub + New API**（辅助） | 本仓库 `hub/` + `deploy/`（New API 使用开源镜像 `calciumion/new-api`） | 29 个 AI 平台账号模块、签到引擎桥接（`dsh-checkin-all` 1.5.15，14 个平台）、余额 / 消耗统计、一键输出 OpenAI API、特殊平台兼容（智谱 `ZhipuV4` / MiniMax 设备码 / OfficeAce 华为云 OAuth） |
+| **调试 / 验证脚本** | 本仓库 `scripts/` | 逐渠道体检（余额 → 签到 → 模型 → 真实对话）、网关模型测试、RPC 调试、极验点选验证码求解客户端、百智云点选验证码全自动领取 |
+
+## 核心特性
+
+- **AI Credits Hub 管理面板**：原生 JS 单页，7 个页面（总览 / 平台模块 / 账号与签到 / API 输出 / 消耗统计 / 运行日志 / 设置），无前端构建步骤。
+- **29 个平台模块**（`hub/platforms.py`）：14 个已接 `dsh-checkin-all` 自动签到；8 个 API 福利站 + 硅基流动 + 魔搭 + 智谱 BigModel（New API `ZhipuV4` 专用渠道 type 26）+ 自测演示通道可一键输出 OpenAI 兼容 API。
+- **统一出口**：New API 在 `18700` 端口提供 `/v1`（OpenAI 兼容），下游填写 Base URL + 主令牌即可调用；每个账号「一键输出 API」自动建 / 更新渠道。
+- **每日自动签到（codearts2api 补丁）**：`times` 1~3 个时刻 + `jitterMinutes` 随机偏移（按「日期#时刻」哈希，天天不同、同一天固定）；同一自然日已成功的渠道在后续补签时段直接跳过。
+- **每日自动签到（Hub）**：进程内后台线程每日 `AUTO_CHECKIN_TIME` 自动签到全部账号 + 定时同步余额。
+- **临期积分优先**：`aggregate.setOrderMode = expiry` 让 `aggregate/*` 聚合模型按积分到期时间升序选用账号。
+- **验证码辅助**：极验 v4 文字点选识别客户端（`captcha_solver.mjs`）；百智云「点选图形」验证码全自动领取（CDP + 网关视觉模型，`baizhi_auto_claim.mjs`）。
+
+## 目录结构
+
+```
+.
+├── README.md
+├── LICENSE                                # MIT（仅覆盖本仓库自有代码与文档）
+├── docs/
+│   ├── 01-平台清单与签到规则.md              # 29 个平台模块 / 奖励规则 / 凭据方式 / 能否输出 API
+│   ├── 02-架构与部署.md                     # AI Credits Hub + New API 架构、数据流、HTTP API、二次开发
+│   ├── 03-特殊平台接入指南.md                # 智谱 ZhipuV4 / MiniMax 设备码 / OfficeAce 华为云 OAuth
+│   └── 04-codearts2api-智能签到补丁.md       # codearts2api 部署、补丁安装、时刻表、验证与排障
+├── codearts2api/
+│   └── patches/2026-12-24-smart-checkin/
+│       ├── patch_auto_checkin.mjs        # 后端补丁脚本（7 处替换，命中数断言）
+│       ├── patch_web_auto_checkin.mjs    # 前端 bundle 补丁脚本
+│       └── README.md
+├── deploy/
+│   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)
+│   ├── .env.example
+│   └── init_newapi.py                    # 幂等初始化 New API 管理员
+├── hub/                                  # AI Credits Hub 源码
+│   ├── server.py platforms.py store.py engine.py newapi.py adapters.py
+│   ├── engine/bridge.mjs                 # dsh-checkin-all 桥接（引擎在构建镜像时从 npm 安装）
+│   ├── static/                           # index.html app.js style.css
+│   ├── Dockerfile
+│   └── tests/                            # smoke_test.py / integration_modules.py / special_platforms.py
+└── scripts/                              # 调试 / 验证 / 验证码脚本（见 scripts/README.md）
+    ├── channel_audit.mjs  gw_chat_test.mjs  rpc_call.mjs
+    ├── captcha_solver.mjs
+    └── baizhi_captcha_claim.mjs  baizhi_centroid.py  baizhi_auto_claim.mjs
+```
+
+## 快速开始 A：部署 codearts2api（主力网关）
+
+> codearts2api 是独立开源项目，本仓库不复制其源码，只提供补丁与部署说明；详细步骤见 [`docs/04-codearts2api-智能签到补丁.md`](docs/04-codearts2api-智能签到补丁.md)。
+
+```bash
+# 1) 拉官方镜像
+docker pull ghcr.io/zhuweiyou/codearts2api:latest
+
+# 2) 启动（网关端口 18720 -> 容器 8080；数据卷 /data 保存账号与配置）
+docker run -d --name codearts2api -p 18720:8080 -v codearts2api-data:/data \
+  ghcr.io/zhuweiyou/codearts2api:latest
+
+# 3) 取管理密钥，打开面板
+docker exec codearts2api cat /data/admin-key
+# 浏览器访问 http://127.0.0.1:18720/admin ，粘贴管理密钥登录
+```
+
+- 需要豆包扫码登录 / 网页类渠道签到时，按上游仓库的 `Dockerfile.browser` 构建带 Chromium 的浏览器镜像（`docs/04` 第 1.2 节）。
+- 打「智能签到」补丁：`docs/04` 第 2 节（两个 patch 脚本 + `docker cp` 写回 + 重启）。
+- 写入随机 3 时段时刻表：
+
+  ```bash
+  export CODEARTS_ADMIN_KEY=$(docker exec codearts2api cat /data/admin-key)
+  node scripts/rpc_call.mjs usage.autoCheckin '{"times":["09:30","14:30","21:00"],"jitterMinutes":120}'
+  ```
+
+- 网关入口：`http://127.0.0.1:18720/v1`（Key 在面板获取）；健康检查 `GET /healthz`。
+
+## 快速开始 B：部署 AI Credits Hub + New API
+
+```bash
+cd deploy
+cp .env.example .env            # 修改 HUB_ADMIN_PASSWORD / NEWAPI_ADMIN_PASSWORD / NEWAPI_SESSION_SECRET
+docker compose up -d --build    # 启动 New API(18700) + Hub(18710)
+python init_newapi.py           # 仅全新数据卷时执行：初始化 New API 管理员（读 .env）
+```
+
+| 服务 | 地址 | 登录 / 说明 |
+| --- | --- | --- |
+| AI Credits Hub 面板 | http://127.0.0.1:18710 | 用 `.env` 的 `HUB_ADMIN_USER` / `HUB_ADMIN_PASSWORD` |
+| New API 控制台 | http://127.0.0.1:18700 | `admin` / `.env` 的 `NEWAPI_ADMIN_PASSWORD` |
+| 统一 OpenAI Base URL | http://127.0.0.1:18700/v1 | Key 见 Hub「API 输出」页（主令牌 `aihub-master`） |
+
+5 分钟体验（无需真实平台账号）：打开 Hub →「账号与签到」已有 `demo` 演示账号 → 点「立即签到」（+100 积分）→「一键输出 API」→「API 输出」页自测调用 →「消耗统计」看到本次用量。架构与配置详见 [`docs/02-架构与部署.md`](docs/02-架构与部署.md)。
+
+## 统一 API 调用示例
+
+```bash
+curl http://127.0.0.1:18700/v1/chat/completions \
+  -H "Authorization: Bearer sk-你的主令牌" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"demo-credit-model","messages":[{"role":"user","content":"你好"}]}'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:18700/v1", api_key="sk-你的主令牌")
+r = client.chat.completions.create(
+    model="demo-credit-model",
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(r.choices[0].message.content)
+```
+
+任意 OpenAI 兼容客户端（Cherry Studio / ChatBox / Cursor / OpenWebUI / LobeChat …）填上 Base URL 与 Key 即可。普通模型名是 `provider/model`（如 `baizhi/deepseek-v4-flash`），可在 `/v1/models` 里查。
+
+## 配置项速查
+
+**Hub / New API（`deploy/.env`）**
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HUB_ADMIN_USER` | `admin` | Hub 面板登录用户 |
+| `HUB_ADMIN_PASSWORD` | `changeme-hub-password` | Hub 面板密码（首次启动写入 `settings` 表） |
+| `NEWAPI_ADMIN_USER` | `admin` | New API 管理员 |
+| `NEWAPI_ADMIN_PASSWORD` | `changeme-newapi-password` | New API 管理员密码 |
+| `NEWAPI_SESSION_SECRET` | `changeme-session-secret` | New API 会话密钥，请改随机值 |
+| `HUB_PUBLIC_URL` | `http://127.0.0.1:18710` | Hub 对外地址 |
+| `NEWAPI_PUBLIC_URL` | `http://127.0.0.1:18700` | New API 对外地址 |
+| `AUTO_CHECKIN_TIME` | `09:00` | Hub 每日自动签到时刻（北京时间） |
+
+**脚本（`scripts/*`，详见 `scripts/README.md`）**
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `CODEARTS_URL` | `http://127.0.0.1:18720` | codearts2api 地址 |
+| `CODEARTS_ADMIN_KEY` | — | codearts2api 管理密钥（`/data/admin-key`） |
+| `CODEARTS_GATEWAY_KEY` | — | codearts2api 网关 Key |
+| `CAPTCHA_SERVICE` | `http://127.0.0.1:7799` | 极验点选识别服务地址 |
+| `CDP_URL` | `http://127.0.0.1:9334` | 浏览器 CDP 地址（`baizhi_*.mjs`） |
+| `VISION_MODEL` | `baizhi/deepseek-v4-flash-vision-exp` | 百智云验证码识别用的视觉模型 |
+| `PYTHON` | `python3` | 运行 `baizhi_centroid.py` 的 Python |
+
+## 脚本工具一览
+
+| 脚本 | 作用 | 示例 |
+| --- | --- | --- |
+| `scripts/channel_audit.mjs` | 逐渠道体检：余额 → 模型列表 → 签到（`--claim`）→ 真实对话（`--chat`） | `CODEARTS_ADMIN_KEY=... CODEARTS_GATEWAY_KEY=... node scripts/channel_audit.mjs --chat` |
+| `scripts/gw_chat_test.mjs` | 通过 `/v1` 网关测试指定模型 | `CODEARTS_GATEWAY_KEY=... node scripts/gw_chat_test.mjs baizhi/deepseek-v4-flash` |
+| `scripts/rpc_call.mjs` | 调用 Jet Hub RPC（查看 / 修改自动签到等） | `CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs usage.autoCheckin '{}'` |
+| `scripts/captcha_solver.mjs` | 极验 v4 文字点选求解客户端 | `node scripts/captcha_solver.mjs status` |
+| `scripts/baizhi_auto_claim.mjs` 等 | 百智云每日积分点选验证码全自动领取 | `CODEARTS_GATEWAY_KEY=... node scripts/baizhi_auto_claim.mjs` |
+
+## 每日自动领取怎么工作
+
+- **codearts2api（补丁后）**：`usage.autoCheckin` 配置 `times`（1~3 个 `HH:MM`）+ `jitterMinutes`（≤120）。默认推荐 `["09:30","14:30","21:00"]` + `120`，实际落在 07:30–11:30（主签，全渠道）/ 12:30–16:30（补签）/ 19:00–23:00（补签）；当天已成功的渠道在补签时段直接显示「今日已领，无需补签」且不发上游请求。
+- **AI Credits Hub**：后台线程按 `AUTO_CHECKIN_TIME` 每日自动签到 + 按 `auto_sync_min` 同步余额，可在「设置」页改。
+- **百智云**（需要图形验证码）：`baizhi_auto_claim.mjs` 成功后写当天标记，同一天再跑直接跳过，适合挂 cron / Windows 计划任务每天跑 1~2 次（可加随机延迟）。
+
+## 边界与免责声明
+
+- 本仓库仅用于**个人账号**的自动化签到与积分管理；各平台签到接口多为非公开接口，随时可能改版失效，奖励规则以平台官方活动页为准。
+- 请遵守目标平台的用户协议与当地法律法规，勿用于批量注册、薅羊毛、商业转售或任何侵权用途。
+- 仓库不包含也不接受真实账号凭据、Cookie、API Key、数据库、日志或含账号信息的截图；部署时请通过环境变量 / 面板录入并妥善保管自己的密钥。
+- 上游 codearts2api / dsh-providers-hub / New API 等项目的版权归各自作者所有，本仓库与它们无隶属关系；补丁与脚本按「原样」提供，不附带任何担保。
+- 如需暴露到局域网 / 公网：请先修改默认密码，再加 HTTPS 反向代理与访问控制。
+
+## 致谢
+
+- [codearts2api](https://github.com/zhuweiyou/codearts2api) / [dsh-providers-hub](https://github.com/iJetLi/dsh-providers-hub)：渠道管理与 OpenAI 网关底座
+- [dsh-checkin-all](https://github.com/AIcivilization/dsh-checkin-all) 1.5.15（MIT）：14 个平台的签到引擎
+- [New API](https://github.com/Calcium-Ion/new-api)：OpenAI 兼容中转站
+- 签到规则调研参考：`panxunying/anyrouter-auto-checkin`、`tututashu/doubao-auto-checkin`、`88lin/workbuddy-auto-signin` 等社区项目
+
+## License
+
+[MIT](./LICENSE)（仅覆盖本仓库自有代码与文档；上游项目以其各自许可证为准）

@@ -1,0 +1,8 @@
+data/
+tests/
+__pycache__/
+*.pyc
+*.db
+*.key
+engine/package/
+engine/node_modules/

@@ -1,0 +1,44 @@
+# AI Credits Hub 一键部署：New API（开源 AI 中转站）+ AI Credits Hub（签到/积分/API 管理中枢）
+# 使用：cd deploy && docker compose up -d --build
+services:
+  aihub-new-api:
+    image: calciumion/new-api:latest
+    container_name: aihub-new-api
+    restart: unless-stopped
+    ports:
+      - "18700:3000"          # New API 控制台 / OpenAI 兼容 API 入口
+    environment:
+      - TZ=Asia/Shanghai
+      - SESSION_SECRET=${NEWAPI_SESSION_SECRET:-please-change-this-session-secret}
+    volumes:
+      - ./new-api-data:/data
+      - ./new-api-logs:/app/logs
+
+  aihub-hub:
+    build:
+      context: ../hub
+      dockerfile: Dockerfile
+    image: ai-credit-hub:1.0.0
+    container_name: aihub-hub
+    restart: unless-stopped
+    ports:
+      - "18710:18710"         # AI Credits Hub 管理面板
+    environment:
+      - TZ=Asia/Shanghai
+      - HUB_PORT=18710
+      - HUB_DATA_DIR=/app/data
+      - HUB_ENGINE_DIR=/app/engine
+      - NODE_BIN=node
+      - HUB_ADMIN_USER=${HUB_ADMIN_USER:-admin}
+      - HUB_ADMIN_PASSWORD=${HUB_ADMIN_PASSWORD:-changeme-hub-password}
+      - HUB_PUBLIC_URL=${HUB_PUBLIC_URL:-http://127.0.0.1:18710}
+      - HUB_INTERNAL_URL=http://aihub-hub:18710
+      - NEWAPI_URL=http://aihub-new-api:3000
+      - NEWAPI_PUBLIC_URL=${NEWAPI_PUBLIC_URL:-http://127.0.0.1:18700}
+      - NEWAPI_ADMIN_USER=admin
+      - NEWAPI_ADMIN_PASSWORD=${NEWAPI_ADMIN_PASSWORD:-changeme-newapi-password}
+      - AUTO_CHECKIN_TIME=${AUTO_CHECKIN_TIME:-09:00}
+    volumes:
+      - ./hub-data:/app/data
+    depends_on:
+      - aihub-new-api

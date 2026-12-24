@@ -1,0 +1,34 @@
+# 凭据与运行数据（永远不要提交）
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+secret.key
+.session_secret
+.newapi_admin_password
+*.log
+logs/
+data/
+deploy/hub-data/
+deploy/new-api-data/
+deploy/new-api-logs/
+cookies*
+*cookie*.json
+credentials*.json
+
+# 构建产物 / 依赖
+__pycache__/
+*.pyc
+node_modules/
+engine/package/
+engine/node_modules/
+dist/
+dist-server/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
