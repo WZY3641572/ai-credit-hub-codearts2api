@@ -1,7 +1,7 @@
 # ai-credit-hub-codearts2api
 
 把多个 AI 平台每天签到领到的积分 / 额度集中管起来，并以统一的 OpenAI 兼容接口对外提供；
-同时给 [codearts2api](https://github.com/zhuweiyou/codearts2api) 加上「智能签到」增强补丁（每天随机 3 个时段、下午 / 晚上只补失败渠道）。
+同时给 [codearts2api](https://github.com/zhuweiyou/codearts2api) 加上两组二次开发补丁：**「智能签到」**（每天随机 3 个时段、下午 / 晚上只补失败渠道）与 **「调用均衡」**（渠道间临期积分优先 + 渠道内账号轮询）。
 
 > 本仓库是**纯净版**：不含任何真实账号、Cookie、API Key、数据库、日志或内部部署数据；所有配置都在部署时通过环境变量或页面录入。
 
@@ -9,7 +9,7 @@
 
 | 组件 | 来源 | 作用 |
 | --- | --- | --- |
-| **codearts2api 增强**（主力） | 上游 [codearts2api](https://github.com/zhuweiyou/codearts2api)（官方镜像 `ghcr.io/zhuweiyou/codearts2api:latest`）+ 本仓库 `codearts2api/patches/` | 多渠道账号池 + 本机 OpenAI 兼容网关。打上补丁后自动签到支持 1~3 个时刻、补签只补当天失败的渠道、`baizhi` 不再误触发 8 小时 429 |
+| **codearts2api 增强**（主力） | 上游 [codearts2api](https://github.com/zhuweiyou/codearts2api)（官方镜像 `ghcr.io/zhuweiyou/codearts2api:latest`）+ 本仓库 `codearts2api/patches/` | 多渠道账号池 + 本机 OpenAI 兼容网关。打上「智能签到」补丁后自动签到支持 1~3 个时刻、补签只补当天失败的渠道、`baizhi` 不再误触发 8 小时 429；打上「调用均衡」补丁后直连 `provider/model` 也会按临期积分跨渠道调度、池式渠道的账号轮流使用 |
 | **AI Credits Hub + New API**（辅助） | 本仓库 `hub/` + `deploy/`（New API 使用开源镜像 `calciumion/new-api`） | 29 个 AI 平台账号模块、签到引擎桥接（`dsh-checkin-all` 1.5.15，14 个平台）、余额 / 消耗统计、一键输出 OpenAI API、特殊平台兼容（智谱 `ZhipuV4` / MiniMax 设备码 / OfficeAce 华为云 OAuth） |
 | **调试 / 验证脚本** | 本仓库 `scripts/` | 逐渠道体检（余额 → 签到 → 模型 → 真实对话）、网关模型测试、RPC 调试、极验点选验证码求解客户端、百智云点选验证码全自动领取 |
 
@@ -20,7 +20,8 @@
 - **统一出口**：New API 在 `18700` 端口提供 `/v1`（OpenAI 兼容），下游填写 Base URL + 主令牌即可调用；每个账号「一键输出 API」自动建 / 更新渠道。
 - **每日自动签到（codearts2api 补丁）**：`times` 1~3 个时刻 + `jitterMinutes` 随机偏移（按「日期#时刻」哈希，天天不同、同一天固定）；同一自然日已成功的渠道在后续补签时段直接跳过。
 - **每日自动签到（Hub）**：进程内后台线程每日 `AUTO_CHECKIN_TIME` 自动签到全部账号 + 定时同步余额。
-- **临期积分优先**：`aggregate.setOrderMode = expiry` 让 `aggregate/*` 聚合模型按积分到期时间升序选用账号。
+- **临期积分优先**：`aggregate.setOrderMode = expiry` 让 `aggregate/*` 聚合模型按积分到期时间升序选用账号；配合 `C2A_AUTO_ROUTE_DIRECT_MODELS=1`，调用方写死的直连 `provider/model` 也会自动并入聚合路由（顺序请求 → 先烧最快到期的积分；并发 → 在途最少自动分散到其它渠道）。
+- **渠道内账号轮询**：池式渠道（raccoon / doubao / monkeycode / qurwork / baizhi / opencode 等）按「最久未用优先」在候选账号间轮换；buddy 系沿用 `BuddyBalanceSelector` 档内轮转（imminent > expiring > permanent）。
 - **验证码辅助**：极验 v4 文字点选识别客户端（`captcha_solver.mjs`）；百智云「点选图形」验证码全自动领取（CDP + 网关视觉模型，`baizhi_auto_claim.mjs`）。
 
 ## 目录结构
@@ -35,10 +36,15 @@
 │   ├── 03-特殊平台接入指南.md                # 智谱 ZhipuV4 / MiniMax 设备码 / OfficeAce 华为云 OAuth
 │   └── 04-codearts2api-智能签到补丁.md       # codearts2api 部署、补丁安装、时刻表、验证与排障
 ├── codearts2api/
-│   └── patches/2026-12-24-smart-checkin/
-│       ├── patch_auto_checkin.mjs        # 后端补丁脚本（7 处替换，命中数断言）
-│       ├── patch_web_auto_checkin.mjs    # 前端 bundle 补丁脚本
-│       └── README.md
+│   └── patches/
+│       ├── 2026-12-24-smart-checkin/        # 智能签到补丁（1~3 时刻 + 补签只补失败）
+│       │   ├── patch_auto_checkin.mjs        # 后端补丁脚本（7 处替换，命中数断言）
+│       │   ├── patch_web_auto_checkin.mjs    # 前端 bundle 补丁脚本
+│       │   └── README.md
+│       └── 2026-12-24-roundrobin-aggregate/  # 调用均衡补丁（渠道内账号轮询 + 直连模型自动临期聚合）
+│           ├── patch_pool_roundrobin.mjs     # 渠道内 LRU 轮询（account-pool.js / credential-resolver.js）
+│           ├── patch_direct_aggregate.mjs    # 直连模型 → aggregate/<规范模型> 改写（opt-in env）
+│           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)
 │   ├── .env.example
@@ -64,7 +70,9 @@
 docker pull ghcr.io/zhuweiyou/codearts2api:latest
 
 # 2) 启动（网关端口 18720 -> 容器 8080；数据卷 /data 保存账号与配置）
+#    C2A_AUTO_ROUTE_DIRECT_MODELS=1：直连 provider/model 自动走临期聚合跨渠道调度（不设 = 上游原行为）
 docker run -d --name codearts2api -p 18720:8080 -v codearts2api-data:/data \
+  -e C2A_AUTO_ROUTE_DIRECT_MODELS=1 \
   ghcr.io/zhuweiyou/codearts2api:latest
 
 # 3) 取管理密钥，打开面板
@@ -74,6 +82,7 @@ docker exec codearts2api cat /data/admin-key
 
 - 需要豆包扫码登录 / 网页类渠道签到时，按上游仓库的 `Dockerfile.browser` 构建带 Chromium 的浏览器镜像（`docs/04` 第 1.2 节）。
 - 打「智能签到」补丁：`docs/04` 第 2 节（两个 patch 脚本 + `docker cp` 写回 + 重启）。
+- 打「调用均衡」补丁（渠道内账号轮询 + 直连模型自动临期聚合）：`docs/04` 第 2.5 节（两个 patch 脚本 + `docker cp` 写回 + 带 `C2A_AUTO_ROUTE_DIRECT_MODELS=1` 重启）。
 - 写入随机 3 时段时刻表：
 
   ```bash
@@ -136,6 +145,13 @@ print(r.choices[0].message.content)
 | `HUB_PUBLIC_URL` | `http://127.0.0.1:18710` | Hub 对外地址 |
 | `NEWAPI_PUBLIC_URL` | `http://127.0.0.1:18700` | New API 对外地址 |
 | `AUTO_CHECKIN_TIME` | `09:00` | Hub 每日自动签到时刻（北京时间） |
+
+**codearts2api 补丁环境变量**
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `C2A_AUTO_ROUTE_DIRECT_MODELS` | 未设（关） | 设为 `1`：直连 `provider/model` 若属于 ≥2 个可用渠道的规范模型组，自动改写为 `aggregate/<规范模型>` 走临期优先 + 并发分散；不设/`0` = 上游原行为 |
+| `C2A_VNC` | 未设 | 设为 `1` 在 5900 端口起 x11vnc 查看内置浏览器登录窗口（仅可信内网） |
 
 **脚本（`scripts/*`，详见 `scripts/README.md`）**
 

@@ -74,6 +74,31 @@ docker restart codearts2api
 
 > 容器内先留 `.bak-20261224` 备份；回滚把备份拷回原名重启即可。补丁脚本自带「每处替换必须恰好命中 1 次」的断言，上游文件变了会直接报错，不会打出半截补丁。
 
+## 2.5 调用均衡补丁（渠道内账号轮询 + 直连模型自动临期聚合）
+
+补丁位于 [`codearts2api/patches/2026-12-24-roundrobin-aggregate/`](../codearts2api/patches/2026-12-24-roundrobin-aggregate/README.md)，解决两类「偏斜」：
+
+| 问题 | 补丁 | 行为 |
+| --- | --- | --- |
+| 调用方写死直连 ID（`workbuddy/deepseek-v4.1-flash` 等），前缀把请求锁死在一个渠道 → 一家积分被用光、别家临期积分作废 | `patch_direct_aggregate.mjs`（**opt-in**：`C2A_AUTO_ROUTE_DIRECT_MODELS=1`） | 直连「渠道/模型」若属于 ≥2 个可用渠道的规范模型组，自动改写为 `aggregate/<规范模型>` 走聚合的临期排序（单发 → 到期最早；并发 → 在途最少自动分散）；单候选 / 未命中 / 异常 → fail-open 保持直连 |
+| 池式渠道（raccoon / doubao / monkeycode / qurwork / baizhi / opencode 等）只消耗手动序第一个账号 | `patch_pool_roundrobin.mjs`（默认生效） | `AccountPool.getAvailableAccount` 在无显式轮换起点时按「最久未用优先」在候选账号间轮换并同步占位；有 DSH 会话 / 显式起点 / 严格手动顺序的渠道保持原语义 |
+
+应用（脚本就地改写、带命中数断言；完整命令见补丁目录 README）：
+
+```bash
+HUB=$(docker exec codearts2api sh -c 'ls -d /app/node_modules/.pnpm/dsh-providers-hub@*/node_modules/dsh-providers-hub/lib | head -1')
+
+# 拷出 5 个文件 → 跑两个补丁 → 拷回 → 重启并带开关
+# ① patch_pool_roundrobin.mjs <account-pool.js> <credential-resolver.js>
+# ② patch_direct_aggregate.mjs <openai-gateway/server.js> <openai-gateway/index.js> <index.js>
+docker run -d --name codearts2api ... -e C2A_AUTO_ROUTE_DIRECT_MODELS=1 ...
+```
+
+- 开关 `C2A_AUTO_ROUTE_DIRECT_MODELS=1` 只控制「直连改写」；不设或 `0` = 上游原行为（直连 ID 不跨渠道），渠道内轮询补丁无开关。
+- 自建镜像可在 `pnpm run build` 前用 RUN 块调用这两个脚本并 `grep -q` 校验标记串（`c2a-pool-roundrobin-patch` / `c2a-direct-aggregate-patch`）。
+- 改写后响应 `model` 显示 `aggregate/<规范模型>`；`caller-usage` 仍按请求原模型名记录，实际承接渠道记在 `token-ledger` 的 provider 维度。
+- 回滚：去掉 `C2A_AUTO_ROUTE_DIRECT_MODELS` 重启 = 关闭直连改写；轮询补丁需换回旧镜像 / 旧文件备份。
+
 ## 3. 配置「随机 3 时段 + 补签只补失败」
 
 通过 Jet Hub RPC 写入（`CODEARTS_ADMIN_KEY` 就是 `/data/admin-key`）：
@@ -105,6 +130,10 @@ node scripts/rpc_call.mjs aggregate.setOrderMode '{"mode":"expiry"}'
 node scripts/rpc_call.mjs aggregate.expiryOrder '{}'   # 查看当前排序
 ```
 
+排序因子：`在途最少 → 到期最早 → 权重 → 健康分 → 价格 → 延迟 → index`。
+**顺序请求**会一直落到到期最早的渠道（先把最临期的积分烧完）；**并发请求**按在途最少自动分散到其它渠道。
+如果调用方用的是直连 `provider/model`（而不是 `aggregate/...`），请配合第 2.5 节的 `C2A_AUTO_ROUTE_DIRECT_MODELS=1` 才会走这套跨渠道排序。
+
 ## 5. 逐渠道验证（只读调试，不改调用逻辑）
 
 ```bash
@@ -131,6 +160,8 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 - `scripts/baizhi_auto_claim.mjs`：全自动闭环（`open` → 网关视觉模型识别九宫格 → 质心 → `answer`），成功后写当天标记，同一天再跑直接跳过。
 
 需要：浏览器以 `--remote-debugging-port=9334` 启动并已登录 baizhi.cloud；`CODEARTS_GATEWAY_KEY` 对应网关里可用的视觉模型（默认 `baizhi/deepseek-v4-flash-vision-exp`，可用 `VISION_MODEL` 覆盖）。详见 `scripts/README.md`。
+
+> 小视口适配：验证码弹窗较高时，窗口过小会让底部按钮栏盖住主图下排（点选不计数）。`baizhi_captcha_claim.mjs` 在 `open` / `answer` 时会用 CDP 把渲染视口临时放大到 1280×960（不改真实窗口，命令结束还原），逐点校验「已点选 n/4」，未计数则同点重试一次。
 
 ## 7. 排障速查
 

@@ -1,4 +1,4 @@
-// 百智云（baizhi.cloud）每日积分「点选图形」验证码 —— 走内置浏览器（CDP 9334）真实鼠标点击。
+// 百智云（baizhi.cloud）每日积分「点选图形」验证码 —— 走浏览器（CDP 9334）真实鼠标点击。
 //
 // 背景：codearts2api 的 baizhi provider 自带 Cap PoW（challenge→solve→redeem），但上游在
 // daily-temporary-credit 这一步还会二次下发「点选图形」验证码（返回 captcha_required:true +
@@ -100,10 +100,14 @@ async function cmdOpen() {
   else { console.log('复用标签:', tab.id, tab.url); await fetch(`${CDP}/json/activate/${tab.id}`); await sleep(800); }
   fs.writeFileSync(STATE, JSON.stringify({ id: tab.id, ws: tab.webSocketDebuggerUrl }));
   const cdp = await getCdp();
+  // 2026-12-24 修复：小窗口（如 948x558 的浏览器）下弹窗高度超出视口，底部按钮栏会盖住主图下排，
+  // 导致点选落到底部栏上不计数（实测「已点选 3/4」）。用 CDP 设备指标覆盖临时把视口放大到 1280x960
+  // 让整张主图完整可见（不改用户窗口大小），本命令结束时清除覆盖。
+  try { await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 960, deviceScaleFactor: 1, mobile: false }); await sleep(500); } catch { /* 忽略 */ }
 
   const ready = JSON.parse(await evaluate(cdp, `JSON.stringify({href: location.href, hasBtn: [...document.querySelectorAll('button')].some(b => (b.innerText||'').replace(/\\s+/g,' ').includes('每日领积分'))})`));
   console.log('页面:', ready.href, '有签到按钮:', ready.hasBtn);
-  if (!ready.hasBtn) { console.log('页面上没有「每日领积分」按钮（可能今日已领或未登录），截图见下'); await screenshot(cdp, path.join(os.tmpdir(), 'baizhi_cdp_now.png')); cdp.close(); return; }
+  if (!ready.hasBtn) { console.log('页面上没有「每日领积分」按钮（可能今日已领或未登录），截图见下'); await screenshot(cdp, path.join(os.tmpdir(), 'baizhi_cdp_now.png')); try { await cdp.send('Emulation.clearDeviceMetricsOverride'); } catch { /* 忽略 */ } cdp.close(); return; }
 
   const r = await evaluate(cdp, `(() => { const all = [...document.querySelectorAll('button')]; const b = all.find(e => (e.innerText||'').replace(/\\s+/g,' ').trim().startsWith('每日领积分')); if (!b) return 'null'; const rc = b.getBoundingClientRect(); return JSON.stringify({x: rc.x + rc.width/2, y: rc.y + rc.height/2}); })()`);
   if (r === 'null') throw new Error('找不到签到按钮');
@@ -120,7 +124,7 @@ async function cmdOpen() {
     return JSON.stringify({captcha:true, thumb: thumb.src, master: master.src, mrect:{x:m.x,y:m.y,w:m.width,h:m.height}, trect:{x:t.x,y:t.y,w:t.width,h:t.height}, nw: master.naturalWidth, nh: master.naturalHeight});
   })()`);
   const j = JSON.parse(dump);
-  if (!j.captcha) { console.log('没弹验证码弹窗，页面文本:', j.text); await screenshot(cdp, path.join(os.tmpdir(), 'baizhi_cdp_now.png')); cdp.close(); return; }
+  if (!j.captcha) { console.log('没弹验证码弹窗，页面文本:', j.text); await screenshot(cdp, path.join(os.tmpdir(), 'baizhi_cdp_now.png')); try { await cdp.send('Emulation.clearDeviceMetricsOverride'); } catch { /* 忽略 */ } cdp.close(); return; }
   fs.writeFileSync(path.join(os.tmpdir(), 'baizhi_captcha_geo.json'), JSON.stringify({ mrect: j.mrect, nw: j.nw, nh: j.nh }));
   const save = (dataUrl, file) => { const m = dataUrl.match(/^data:image\/(\w+);base64,(.*)$/s); fs.writeFileSync(file, Buffer.from(m[2], 'base64')); return file; };
   const thumbFile = path.join(os.tmpdir(), 'baizhi_live_thumb.png');
@@ -132,6 +136,7 @@ async function cmdOpen() {
   console.log('master :', masterFile);
   console.log('mrect  :', JSON.stringify(j.mrect));
   console.log('下一步: 看图后执行 answer "<主图内 4 个点的 [x,y]（主图原始像素坐标，0..' + (j.nw || 300) + '）>"');
+  try { await cdp.send('Emulation.clearDeviceMetricsOverride'); } catch { /* 忽略 */ }
   cdp.close();
 }
 
@@ -139,25 +144,42 @@ async function cmdAnswer(ptsArg) {
   const pts = JSON.parse(ptsArg);
   if (!Array.isArray(pts) || pts.length !== 4) throw new Error('需要 4 个点，形如 [[x,y],[x,y],[x,y],[x,y]]');
   const cdp = await getCdp();
-  const geo = JSON.parse(await evaluate(cdp, `(() => { const master = [...document.querySelectorAll('img')].find(i => i.alt === '点选验证码主图'); if (!master) return JSON.stringify({ok:false}); const m = master.getBoundingClientRect(); const b = [...document.querySelectorAll('button')].find(x => x.innerText.trim() === '确认领取'); return JSON.stringify({ok:true, mrect:{x:m.x,y:m.y,w:m.width,h:m.height}, nw: master.naturalWidth, nh: master.naturalHeight, btn: b ? (()=>{const r=b.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})() : null}); })()`));
+  // 2026-12-24 修复：与 open 一致，临时放大视口避免底部按钮栏遮住主图下排（否则下排点选不计数）
+  try { await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 960, deviceScaleFactor: 1, mobile: false }); await sleep(500); } catch { /* 忽略 */ }
+  const geo = JSON.parse(await evaluate(cdp, `(() => { const master = [...document.querySelectorAll('img')].find(i => i.alt === '点选验证码主图'); if (!master) return JSON.stringify({ok:false}); const m = master.getBoundingClientRect(); const b = [...document.querySelectorAll('button')].find(x => x.innerText.trim() === '确认领取'); const act = document.querySelector('.MuiDialogActions-root'); return JSON.stringify({ok:true, mrect:{x:m.x,y:m.y,w:m.width,h:m.height}, nw: master.naturalWidth, nh: master.naturalHeight, btn: b ? (()=>{const r=b.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})() : null, actTop: act ? act.getBoundingClientRect().top : null}); })()`));
   if (!geo.ok) throw new Error('页面上没有主图（弹窗不在？）');
   const m = geo.mrect;
   const nw = geo.nw || 300, nh = geo.nh || 300;
+  if (geo.actTop != null && m.y + m.h > geo.actTop - 2) console.log('⚠️ 主图底部被按钮栏遮挡（视口仍然过小）:', JSON.stringify({imgBottom: m.y + m.h, actTop: geo.actTop}));
+  const readPicked = async () => Number((String(await evaluate(cdp, `(document.body.innerText.match(/已点选 (\\d)\\/4/) || ['','0'])[1]`)) || '0'));
+  let clicked = await readPicked();
   for (const [px, py] of pts) {
     const x = m.x + px * m.w / nw, y = m.y + py * m.h / nh;
+    const before = clicked;
     await click(cdp, x, y);
     await sleep(450);
-    console.log('click', px, py, '->', x.toFixed(1), y.toFixed(1));
+    clicked = await readPicked();
+    if (clicked <= before) {
+      // 2026-12-24：点选未计数（落点被遮挡/被吞）→ 同点重试一次
+      console.log('click', px, py, '->', x.toFixed(1), y.toFixed(1), '未计数，重试');
+      await sleep(250);
+      await click(cdp, x, y);
+      await sleep(450);
+      clicked = await readPicked();
+      if (clicked <= before) { console.log('重试仍未计数，本轮放弃'); try { await cdp.send('Emulation.clearDeviceMetricsOverride'); } catch { /* 忽略 */ } cdp.close(); return; }
+    }
+    console.log('click', px, py, '->', x.toFixed(1), y.toFixed(1), `已点选 ${clicked}/4`);
   }
-  const picked = await evaluate(cdp, `(document.body.innerText.match(/已点选 \\d\\/\\d/) || [''])[0]`);
+  const picked = `已点选 ${clicked}/4`;
   console.log('已点选状态:', picked);
   const btn = JSON.parse(await evaluate(cdp, `(() => { const b = [...document.querySelectorAll('button')].find(x => x.innerText.trim() === '确认领取'); if (!b) return 'null'; const r = b.getBoundingClientRect(); return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2, disabled: b.disabled}); })()`));
-  if (!btn || btn.disabled) { console.log('确认领取按钮不可用，可能是点选无效/过期，请重新 open'); cdp.close(); return; }
+  if (!btn || btn.disabled) { console.log('确认领取按钮不可用，可能是点选无效/过期，请重新 open'); try { await cdp.send('Emulation.clearDeviceMetricsOverride'); } catch { /* 忽略 */ } cdp.close(); return; }
   await click(cdp, btn.x, btn.y);
   await sleep(2500);
   const res = JSON.parse(await evaluate(cdp, `JSON.stringify({ hasModal: document.body.innerText.includes('验证后领取积分'), head: document.body.innerText.slice(0, 120).replace(/\\n/g,' | '), msg: (document.body.innerText.match(/(领取成功|今日已领取|验证未通过[^\\n]*|验证码已过期[^\\n]*)/)||[''])[0] })`));
   console.log('结果:', JSON.stringify(res));
   await screenshot(cdp, path.join(os.tmpdir(), 'baizhi_cdp_after.png'));
+  try { await cdp.send('Emulation.clearDeviceMetricsOverride'); } catch { /* 忽略 */ }
   cdp.close();
 }
 

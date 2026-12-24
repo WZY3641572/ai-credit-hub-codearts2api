@@ -101,3 +101,5 @@ node baizhi_captcha_claim.mjs close
 - Windows：任务计划程序 → 新建任务 → 操作「启动程序」`node.exe`，参数 `baizhi_auto_claim.mjs`，起始于脚本目录，并在任务里设置环境变量 `CODEARTS_GATEWAY_KEY`；触发器可加「随机延迟」让每天时间不固定。
 
 > 同一天成功后再跑会直接 `exit 0`，所以可以放心在上午、晚上各挂一次（「补签只补失败」）。
+
+> **小视口适配（2026-12-24 修复）**：窗口较矮（例如 948×558 的内置浏览器视图）时，验证码弹窗会超出视口，底部「重新点选 / 确认领取」按钮栏压在主图下排——点选落到底部栏上不计数（页面停在「已点选 3/4」、确认按钮 disabled）。`baizhi_captcha_claim.mjs` 的 `open` / `answer` 现在会先用 CDP `Emulation.setDeviceMetricsOverride` 把渲染视口临时放大到 1280×960（不改真实窗口大小，命令结束清除），并按「已点选 n/4」逐点校验计数、未计数时同点重试一次；仍失败则放弃本轮由 `baizhi_auto_claim.mjs` 换图重试。
