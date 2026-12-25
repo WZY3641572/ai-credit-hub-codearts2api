@@ -7,7 +7,8 @@
 | 现象 | 根因 |
 | --- | --- |
 | 调用方全天流量都写死 `workbuddy/deepseek-v4.1-flash`、`buddy/deepseek-v4.1-flash` 这类**直连「渠道/模型」ID** | 前缀把请求锁死在一个渠道；聚合的「临期优先」只对 `aggregate/<规范模型>` 生效 ⇒ 跨渠道自动调整根本走不到，一个渠道的积分被用光，别家的临期积分作废 |
-| 渠道内用量偏斜（如 raccoon 154 次全在同一个号、doubao / monkeycode / qurwork / baizhi / opencode 同样只消耗手动序第一个号） | 这些走 `credential-resolver.js ③ → AccountPool.getAvailableAccount`，`rotationStartId=undefined` 时恒取候选第一个 ⇒ 渠道内不轮换（buddy 系由 `BuddyBalanceSelector` 按档位轮转，但要上游已有该逻辑） |
+| 渠道内用量偏斜（如 raccoon 或 opencode 只消耗手动序第一个号） | 走 `credential-resolver.js` ③ 池路径的渠道在 `rotationStartId=undefined` 时恒取候选第一个 ⇒ 渠道内不轮换（buddy 系由 `BuddyBalanceSelector` 按档位轮转；opencode 自带身份轮换） |
+| `doubao / monkeycode / monkeycodeintl / qurwork / baizhi` 同样恒用第一个账号（本补丁未覆盖，由 2026-12-25 补丁补齐） | 它们不走 `credential-resolver` 池的 `AccountPool.getAvailableAccount`：`slots` 回调按池序返回，适配器按数组顺序尝试；`doubao` 为有状态会话协议（会话粘性 + 账号轮转）⇒ 见 [`2026-12-25-session-reuse-slots`](../2026-12-25-session-reuse-slots/README.md) |
 
 `aggregate/<规范模型>` 本身工作正常：单发落到最早到期渠道；4 并发分别落到
 workbuddy / buddy / raccoon / doubao（全部 200）—— 「在途最少 → 到期最早 → 权重 → 健康分 → 倍率」

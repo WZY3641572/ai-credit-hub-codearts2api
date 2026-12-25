@@ -81,7 +81,9 @@ docker restart codearts2api
 | 问题 | 补丁 | 行为 |
 | --- | --- | --- |
 | 调用方写死直连 ID（`workbuddy/deepseek-v4.1-flash` 等），前缀把请求锁死在一个渠道 → 一家积分被用光、别家临期积分作废 | `patch_direct_aggregate.mjs`（**opt-in**：`C2A_AUTO_ROUTE_DIRECT_MODELS=1`） | 直连「渠道/模型」若属于 ≥2 个可用渠道的规范模型组，自动改写为 `aggregate/<规范模型>` 走聚合的临期排序（单发 → 到期最早；并发 → 在途最少自动分散）；单候选 / 未命中 / 异常 → fail-open 保持直连 |
-| 池式渠道（raccoon / doubao / monkeycode / qurwork / baizhi / opencode 等）只消耗手动序第一个账号 | `patch_pool_roundrobin.mjs`（默认生效） | `AccountPool.getAvailableAccount` 在无显式轮换起点时按「最久未用优先」在候选账号间轮换并同步占位；有 DSH 会话 / 显式起点 / 严格手动顺序的渠道保持原语义 |
+| 走 `credential-resolver` 池路径的渠道（raccoon / minimax / magicrew / zcode 等）只消耗手动序第一个账号 | `patch_pool_roundrobin.mjs`（默认生效） | `AccountPool.getAvailableAccount` 在无显式轮换起点时按「最久未用优先」在候选账号间轮换并同步占位；有 DSH 会话 / 显式起点 / 严格手动顺序的渠道保持原语义 |
+| `slots` 型渠道（monkeycode / monkeycodeintl / qurwork / baizhi）同样恒取第一个账号 | `2026-12-25` 的 `patch_slots_roundrobin.mjs`（见 2.6） | 接线层按 provider 轮换可用槽起点；失败仍会尝试后续账号；单账号退化为原行为 |
+| 豆包（`doubao`）为有状态网页协议，无 `sessionId` 时缓存退化成单槽且只在消息变长时复用 → 重复探针/轮询每轮新建上游会话 | `2026-12-25` 的 `patch_doubao_session_reuse.mjs`（见 2.6） | 稳定逻辑会话指纹 + 逐消息前缀校验 + 同长度重试复用 + 账号粘性/失败冷却 |
 
 应用（脚本就地改写、带命中数断言；完整命令见补丁目录 README）：
 
@@ -98,6 +100,22 @@ docker run -d --name codearts2api ... -e C2A_AUTO_ROUTE_DIRECT_MODELS=1 ...
 - 自建镜像可在 `pnpm run build` 前用 RUN 块调用这两个脚本并 `grep -q` 校验标记串（`c2a-pool-roundrobin-patch` / `c2a-direct-aggregate-patch`）。
 - 改写后响应 `model` 显示 `aggregate/<规范模型>`；`caller-usage` 仍按请求原模型名记录，实际承接渠道记在 `token-ledger` 的 provider 维度。
 - 回滚：去掉 `C2A_AUTO_ROUTE_DIRECT_MODELS` 重启 = 关闭直连改写；轮询补丁需换回旧镜像 / 旧文件备份。
+
+## 2.6 会话复用 + slots 轮询补丁（2026-12-25）
+
+补丁位于 [`codearts2api/patches/2026-12-25-session-reuse-slots/`](../codearts2api/patches/2026-12-25-session-reuse-slots/README.md)，解决两个实际问题：
+
+| 问题 | 补丁 | 行为 |
+| --- | --- | --- |
+| 豆包适配器在 `options.sessionId` 缺失时缓存键退化为 `accountId + '\0-'`，且仅当消息条数变长才复用；重复探针 / 重试消息数相同 → 每轮 `need_create_conversation: true` 批量新建上游会话 | `patch_doubao_session_reuse.mjs` | 用 `system + 首条 user` 的 sha256 生成逻辑会话键（只用于适配器内部缓存/串行队列，不改写 `options.sessionId`，不影响 `credential-resolver` 轮询与 aggregate pin）；缓存记录逐条消息指纹，复用前校验前缀；长度相同直接复用、变长走增量；并发同逻辑会话串行；新会话按账号 cursor 轮转，已有会话优先粘住所属账号；账号+模型失败冷却 5 分钟（`DOUBAO_ACCOUNT_FALLBACK_COOLDOWN_MS`），冷却期内自动换下一个账号，ACK 成功后清除冷却；显式 `sessionId` 前缀不一致仍安全新建 |
+| `monkeycode / monkeycodeintl / qurwork / baizhi` 的 slots 回调按池序返回，适配器恒尝试第一个启用账号，实际没有渠道内轮换 | `patch_slots_roundrobin.mjs` | 向 `index.js` 注入 `c2aRoundRobinSlots(providerId, slots)`，按 provider 轮换可用槽起点；单槽退化为原行为，不增删槽位、不改失败重试语义 |
+
+应用方式：将两个脚本 COPY 进镜像，在 `pnpm prune --prod` **之前** 各加一个 `RUN` 层执行；脚本自带幂等跳过（标记串）和锚点唯一性校验，上游代码变化会直接失败而不会打出半截补丁。
+
+- 容器内豆包适配器路径：`/app/node_modules/.pnpm/dsh-providers-hub@*/node_modules/dsh-providers-hub/lib/doubao-adapter.js`；slots 接线在 `.../lib/index.js`。
+- 验证要点：同一无 `sessionId` 探针连续 3 次仅第 1 次 `need_create_conversation: true`，后两次复用同一 `conversation_id`；显式会话前缀不一致会安全新建；多豆包账号新会话轮转，单账号上游限流时 5 分钟内不再反复命中同一失败账号；`qurwork / baizhi` 双账号各请求 1 次在 `token-ledger` 中分别落到不同账号。
+- 保持上游行为：缓存 TTL 仍为 30 分钟；显式 `sessionId` 调用方式不变；`BAIZHI / QURWORK / MONKEYCODE` 的失败重试与账号池语义不变。
+- 回滚：换回未打这两个补丁的旧镜像 / 旧文件备份并重启（建议切换前保留旧容器以便秒级回滚）。
 
 ## 3. 配置「随机 3 时段 + 补签只补失败」
 
