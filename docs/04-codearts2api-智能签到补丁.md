@@ -208,3 +208,13 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 | 自动签到不触发 | `node scripts/rpc_call.mjs usage.autoCheckin '{}'` 看 `enabled`、`times`、`nextRunAt`、`lastResult` |
 | 某渠道一直失败 | 用 `channel_audit.mjs --claim` 单独看该渠道 `claim` 返回的 message；签到失败可能只是「今日已领」 |
 | `baizhi` 一直 429 | 自动签到里已跳过 baizhi，若手动连续重试也会触发 8 小时限流，等限流解除后再跑 `baizhi_auto_claim.mjs` |
+
+## 8. 第三方渠道扩展与 DevEco 登录修复（2026-12-28）
+
+补丁位于 [`codearts2api/patches/2026-12-28-extra-channels/`](../codearts2api/patches/2026-12-28-extra-channels/README.md)。
+
+- **渠道**：FreeCode（设备流 + DPoP 直连）、WPS 灵犀（Cookie，14 个模型）、Meoo 秒悟、百度搭子（Cookie）。模型调用走 `lingxi/<id>`、`freecode/<id>` 等 `provider/model` 形式；面板在「渠道管理」rail 末尾，与管理 API `/admin/extra/api/*` 同源。
+- **账号存储**：独立 `/data/extra-channels.json`（0600），不触碰上游账号池与 `.credentials.yaml`；接口只回脱敏摘要。
+- **自动签到**：服务内定时器对齐 `/data/jet-hub/auto-checkin.json` 的 `times` + `jitterMinutes`（`日期#时段` 哈希随机偏移），当日成功/已领即记 `providerSlots`，下午与晚上只补失败；结果追加 `/data/jet-hub/checkin-log.jsonl`。WPS 每日登录奖励 100 智点已实测到账（`100 → 199`，含一次对话扣 1 点）。
+- **DevEco 登录修复**：`startLogin()` 优先用 `DEVECO_PUBLIC_CALLBACK_PORT=18720` 生成授权页，`GET/POST /callback` 由主服务承接；`code` 不匹配时保持 `waiting` 返回等待页。旧本机回调端口逻辑保留为回退。
+- **实测边界**：WPS 灵犀完成了真实账号验证 + `/v1/chat/completions` 对话 + 一键领取 100 智点；FreeCode 设备码启动/轮询/取消已通，但尚无登录态；Meoo 与百度搭子需要用户先在浏览器完成登录或粘贴 Key/Cookie，未登录时账号数为 0，不会伪造。

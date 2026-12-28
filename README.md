@@ -24,6 +24,7 @@
 - **渠道内账号轮询**：池式渠道（raccoon / minimax / magicrew / zcode 等）按「最久未用优先」在候选账号间轮换；buddy / workbuddy / trae 等沿用 `BuddyBalanceSelector` 档内轮转（imminent > expiring > permanent）；slots 型 `monkeycode` / `monkeycodeintl` / `qurwork` / `baizhi` 由 `2026-12-25` 补丁按请求轮换槽位起点。
 - **有状态渠道会话复用**：豆包适配器支持稳定逻辑会话指纹（优先用显式 `sessionId`，缺失时用 `system + 首条 user` 摘要）、逐消息前缀校验与账号粘性；重复探针 / 重试复用同一上游会话，不再每轮新建；多账号新会话轮转，账号+模型失败后冷却 5 分钟自动避开，恢复后继续参与轮询。
 - **聚合路由容错**：聚合候选失败按 `auth / rate / quota / other` 分级冷却；豆包 `710022002` / `710022004` 与 trae `403 AUTH` 正确归类，30 分钟记忆窗口内连续失败指数退避（`rate` 60s → 120s → 240s → 300s，`auth` 2 小时），并尊重上游 `Retry-After`（上限 30 分钟）；豆包全账号冷却时直接返回 `RATE_LIMIT` 不碰上游，由聚合层切换下一候选。
+- **第三方渠道扩展（2026-12-28）**：渠道管理页新增 FreeCode（设备流 OAuth + DPoP 直连）、WPS 灵犀（Cookie，14 个模型）、Meoo 秒悟（控制面 Key / 项目服务 AK）、百度搭子（Cookie），统一走 `/v1/chat/completions` 的 `provider/model` 模型 ID；面板支持单账号/整渠道一键领取、刷新积分与模型目录；自动签到沿用随机 3 时段与「只补失败」规则。同时修复 DevEco 登录：回调改走主服务 `/callback`（宿主已发布端口 18720），不再因容器未映射 10101/34567+ 而在 Firefox 失败。
 - **验证码辅助**：极验 v4 文字点选识别客户端（`captcha_solver.mjs`）；百智云「点选图形」验证码全自动领取（CDP + 网关视觉模型，`baizhi_auto_claim.mjs`）。
 
 ## 目录结构
@@ -53,6 +54,10 @@
 │       │   └── README.md
 │       └── 2026-12-28-aggregate-resilience/   # 聚合路由容错（429/403 分级冷却、指数退避、全冷却快速失败）
 │           ├── patch_aggregate_resilience.mjs # 错误分类 / 失败记忆指数退避 / Retry-After 下限
+│           └── README.md
+│       └── 2026-12-28-extra-channels/        # 第三方渠道（FreeCode/WPS 灵犀/Meoo/百度搭子）+ DevEco 回调修复
+│           ├── patch_extra_channels.mjs      # server/Dockerfile/Deveco/前端挂载补丁
+│           ├── files/                        # 新增模块、vendor 协议实现与渠道面板
 │           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)
@@ -94,6 +99,7 @@ docker exec codearts2api cat /data/admin-key
 - 打「调用均衡」补丁（渠道内账号轮询 + 直连模型自动临期聚合）：`docs/04` 第 2.5 节（两个 patch 脚本 + `docker cp` 写回 + 带 `C2A_AUTO_ROUTE_DIRECT_MODELS=1` 重启）。
 - 打「会话复用 + slots 轮询」补丁（豆包不批量新建对话、monkeycode/qurwork/baizhi 多账号轮换）：`docs/04` 第 2.6 节。
 - 打「聚合路由容错」补丁（429/403 分级冷却、指数退避、豆包全账号冷却快速失败）：`docs/04` 第 2.7 节。
+- 打「第三方渠道扩展 + DevEco 回调修复」补丁（FreeCode / WPS 灵犀 / Meoo 秒悟 / 百度搭子）：`docs/04` 第 2.8 节。
 - 写入随机 3 时段时刻表：
 
   ```bash
