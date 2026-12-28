@@ -1,7 +1,7 @@
 # ai-credit-hub-codearts2api
 
 把多个 AI 平台每天签到领到的积分 / 额度集中管起来，并以统一的 OpenAI 兼容接口对外提供；
-同时给 [codearts2api](https://github.com/zhuweiyou/codearts2api) 加上四组二次开发补丁：**「智能签到」**（每天随机 3 个时段、下午 / 晚上只补失败渠道）、**「调用均衡」**（渠道间临期积分优先 + 渠道内账号轮询）、**「会话复用」**（豆包轮询不再批量新建对话 + slots 型渠道账号轮换）与 **「聚合容错」**（429/403 错误分级冷却、指数退避、全账号冷却快速失败，减少无效重试）。
+同时给 [codearts2api](https://github.com/zhuweiyou/codearts2api) 加上五组二次开发补丁：**「智能签到」**（每天随机 3 个时段、下午 / 晚上只补失败渠道）、**「调用均衡」**（渠道间临期积分优先 + 渠道内账号轮询）、**「会话复用」**（豆包轮询不再批量新建对话 + slots 型渠道账号轮换）、**「聚合容错」**（429/403 错误分级冷却、指数退避、全账号冷却快速失败，减少无效重试）与 **「渠道人机验证自动通过」**（豆包 `710022004 + verify` 语义拖拽验证码自动识别通过并重发原请求）。
 
 > 本仓库是**纯净版**：不含任何真实账号、Cookie、API Key、数据库、日志或内部部署数据；所有配置都在部署时通过环境变量或页面录入。
 
@@ -26,6 +26,7 @@
 - **聚合路由容错**：聚合候选失败按 `auth / rate / quota / other` 分级冷却；豆包 `710022002` / `710022004` 与 trae `403 AUTH` 正确归类，30 分钟记忆窗口内连续失败指数退避（`rate` 60s → 120s → 240s → 300s，`auth` 2 小时），并尊重上游 `Retry-After`（上限 30 分钟）；豆包全账号冷却时直接返回 `RATE_LIMIT` 不碰上游，由聚合层切换下一候选。
 - **第三方渠道扩展（2026-12-28）**：渠道管理页新增 FreeCode（设备流 OAuth + DPoP 直连）、WPS 灵犀（Cookie，14 个模型）、Meoo 秒悟（网页 Cookie / 浏览器 OAuth PKCE / 控制面 Key / 项目服务 AK）、百度搭子（网页 Cookie 或桌面版解密 Cookie），统一走 `/v1/chat/completions` 的 `provider/model` 模型 ID；面板支持单账号/整渠道一键领取、刷新积分与模型目录；自动签到沿用随机 3 时段与「只补失败」规则。百度搭子可跑 `scripts/import-dumate-desktop.mjs` 从桌面版一键导入 Cookie + 真实设备标识/版本，同时领取 PC 端与网页端每日积分；Meoo 网页 Cookie 可走 `/api/mc/entitlement/init` 每日签到并显示积分。同时修复 DevEco 登录：回调改走主服务 `/callback`（宿主已发布端口 18720），不再因容器未映射 10101/34567+ 而在 Firefox 失败。流式适配器为 OpenAI 兼容 SSE 显式设置 120 秒首片/分片超时并透传 `maxTokens`，修复百度搭子和 Meoo 流式调用报 `sse chunk timeout after undefinedms` 的问题。渠道页左侧入口按原生渠道同样的「已打开 / 已关闭」分组与拼音首字母排序（DevEco 与四个第三方渠道一并归位，计数包含在内）；点击后在右侧主内容区以不透明全屏卡片打开，提供「账号管理 / 可用模型」双 Tab、摘要指标、账号卡片与折叠添加表单，不再使用压暗侧栏的右侧抽屉。
 - **验证码辅助**：极验 v4 文字点选识别客户端（`captcha_solver.mjs`）；百智云「点选图形」验证码全自动领取（CDP + 网关视觉模型，`baizhi_auto_claim.mjs`）。
+- **渠道人机验证自动通过（2026-12-28）**：豆包渠道返回 `710022004` 且 `extra.decision.type=verify` 时，不再误当普通限流冷却；适配器调用同进程 `/admin/captcha-verify/api/solve`，复用账号 Cookie 在容器 Chromium 中发送消息触发验证码弹窗，截图后由网关视觉模型判断 3x3 匹配图格，真实拖拽并提交通过验证，随后重建请求重发原请求；日志完整记录 `[captcha-verify] 检测到人机验证 → 自动通过 → 验证通过，重发原请求 → 原请求已恢复`（或失败回退）。自动清洗历史 cURL 格式脏 Cookie 并回写凭据；详细说明见 [`codearts2api/patches/2026-12-28-doubao-captcha-verify/`](codearts2api/patches/2026-12-28-doubao-captcha-verify/README.md)。
 
 ## 目录结构
 
@@ -52,13 +53,17 @@
 │       │   ├── patch_doubao_session_reuse.mjs # 逻辑会话指纹 / 前缀校验 / 账号粘性 / 失败冷却（12-28 更新：全冷却快速失败）
 │       │   ├── patch_slots_roundrobin.mjs     # monkeycode/qurwork/baizhi slots 槽位轮换
 │       │   └── README.md
-│       └── 2026-12-28-aggregate-resilience/   # 聚合路由容错（429/403 分级冷却、指数退避、全冷却快速失败）
-│           ├── patch_aggregate_resilience.mjs # 错误分类 / 失败记忆指数退避 / Retry-After 下限
-│           └── README.md
-│       └── 2026-12-28-extra-channels/        # 第三方渠道（FreeCode/WPS 灵犀/Meoo/百度搭子）+ DevEco 回调修复
-│           ├── patch_extra_channels.mjs      # server/Dockerfile/Deveco/前端挂载补丁
-│           ├── files/                        # 新增模块、vendor 协议实现与渠道面板
-│           ├── scripts/import-dumate-desktop.mjs # 百度搭子桌面版 Cookie/设备标识一键导入
+│       ├── 2026-12-28-aggregate-resilience/   # 聚合路由容错（429/403 分级冷却、指数退避、全冷却快速失败）
+│       │   ├── patch_aggregate_resilience.mjs # 错误分类 / 失败记忆指数退避 / Retry-After 下限
+│       │   └── README.md
+│       ├── 2026-12-28-extra-channels/        # 第三方渠道（FreeCode/WPS 灵犀/Meoo/百度搭子）+ DevEco 回调修复
+│       │   ├── patch_extra_channels.mjs      # server/Dockerfile/Deveco/前端挂载补丁
+│       │   ├── files/                        # 新增模块、vendor 协议实现与渠道面板
+│       │   ├── scripts/import-dumate-desktop.mjs # 百度搭子桌面版 Cookie/设备标识一键导入
+│       │   └── README.md
+│       └── 2026-12-28-doubao-captcha-verify/ # 豆包渠道人机验证自动通过（语义拖拽验证码）
+│           ├── patch_doubao_captcha_verify.mjs # 源码/服务/Dockerfile 应用补丁
+│           ├── files/                        # 验证码服务、管理路由与豆包适配器构建期补丁
 │           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)

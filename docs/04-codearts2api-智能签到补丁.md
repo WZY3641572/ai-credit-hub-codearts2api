@@ -220,3 +220,13 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 - **自动签到**：服务内定时器对齐 `/data/jet-hub/auto-checkin.json` 的 `times` + `jitterMinutes`（`日期#时段` 哈希随机偏移），当日成功/已领即记 `providerSlots`，下午与晚上只补失败；结果追加 `/data/jet-hub/checkin-log.jsonl`。WPS 每日登录奖励 100 智点已实测到账（`100 → 199`，含一次对话扣 1 点）；百度搭子双端签到接口已实测幂等返回“PC端、网页端今日已领”；Meoo 网页签到已实测返回“今日已领取”（每日登录积分接口）。
 - **DevEco 登录修复**：`startLogin()` 优先用 `DEVECO_PUBLIC_CALLBACK_PORT=18720` 生成授权页，`GET/POST /callback` 由主服务承接；`code` 不匹配时保持 `waiting` 返回等待页。旧本机回调端口逻辑保留为回退。
 - **实测边界**：WPS 灵犀完成了真实账号验证 + `/v1/chat/completions` 对话 + 一键领取 100 智点；FreeCode 设备码启动/轮询/取消已通，但尚无登录态；百度搭子已实测双端签到幂等与桌面版设备标识导入；Meoo 网页 Cookie 已实测签到/积分（500 积分）可用，模型网关因账号侧项目冻结/云实例配额受限，需用户在 Meoo 控制台续费解冻或释放旧项目后才能调用模型；未登录时不会伪造账号。
+
+## 9. 豆包渠道人机验证自动通过（2026-12-28）
+
+补丁位于 [`codearts2api/patches/2026-12-28-doubao-captcha-verify/`](../codearts2api/patches/2026-12-28-doubao-captcha-verify/README.md)。
+
+- **触发识别**：豆包适配器读到 `error_code=710022004` 且 `extra.decision.type=verify`（如 `subtype=semantic_reasoning`、`verify_scene=doubao_message_web`）时，不再把该帧当作普通限流失败，而是调用同进程管理路由 `POST /admin/captcha-verify/api/solve`。
+- **自动通过**：服务复用该账号 Cookie 启动独立临时 Chromium（容器内 Xvfb），打开豆包网页端发送消息触发挥窗；通过 OOPIF CDP target 读取 3x3 `<canvas>` / `.drag-area` 坐标，截取弹窗图片交给网关视觉模型（默认 `aggregate/deepseek-v4-flash-vision-exp`）识别匹配格，真实拖拽并提交；每轮先刷新以避开验证码超时，默认最多 2 轮。
+- **重试与日志**：通过后适配器重建请求体并重发原请求一次；失败则回退原有 `SERVER` 错误与冷却逻辑。日志统一带 `[captcha-verify]` 前缀，顺序为「检测到人机验证 → 开始自动通过 → 验证通过 → 验证通过，重发原请求 → 原请求已恢复（或失败回退）」，并落盘 `/data/captcha-verify-log.jsonl`（无 Cookie/密钥）。
+- **构建与部署**：在 r9 补丁后先应用 `patch_doubao_captcha_verify.mjs`，再构建镜像（内部执行 `docker/patch-doubao-captcha-verify.mjs` 修改上游 `doubao-adapter.js` 与 `index.js` 的豆包 slots）。运行环境需保留 `DSH_DOUBAO_BROWSER_PATH=/usr/bin/chromium`、`DISPLAY=:99` 与 Xvfb；历史 cURL 格式脏 Cookie 会在首次调用验证码服务时自动清洗并回写凭据。
+- **实测结果**：适配器 `doubaoVerifyChallengeOf()` 对 `710022004+verify` 返回 `{code,scene,subtype,from,logId}`、对普通帧/非 verify 决策返回 `undefined`；真实浏览器流程已完整通过一次（视觉识别 → CDP 拖拽 → 提交 → 弹窗关闭，随后原 Cookie 直接请求豆包 API 正常 200）；生产路由鉴权 `401`、非豆包 `skipped`、网关模型调用均正常。
