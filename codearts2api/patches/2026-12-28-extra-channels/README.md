@@ -12,16 +12,21 @@
     3. **API Key / 项目服务 AK**：`meoo_ak_…` 控制面 Key 或 `meoo_project_service_v1.…` 项目服务 AK。
     网页 Cookie 绑定后即使模型网关暂时不可用（项目冻结/未开通 AI 服务）也会保留账号并显示可用积分与原因；不会自动删除或修改远端项目。
   - `freecode`：设备流 OAuth + DPoP（复用开源 `freecode2api` 的 `constants/dpop/deviceflow/identity`），浏览器提交设备码即可登录；Anthropic Messages 流式转 DSH 块。
-- `files/web/`：渠道页 rail 注入 4 个渠道行 + 覆盖式管理面板（添加凭据、Meoo 浏览器授权、启停、刷新积分、单账号/本渠道一键领取、模型列表）。
+- `files/web/`：第三方渠道的左侧入口与完整详情页（`ExtraChannels.tsx` + `ExtraChannels.module.less` + `api/extra-channels.ts`）。
+
+  - **左侧入口与原生渠道一致**：按启停状态归入「已打开 / 已关闭」两组，计数包含第三方渠道与 DevEco；分组内用上游同款「拼音首字母桶 → 完整名称 → 地区排序 → ID」规则交错排序（如 百度搭子排在 AutoClaw 与 百智云之间，WPS 灵犀排在 WorkBuddy 与 ZCode 之间），不再把第三方渠道堆在「已关闭」标题下面。
+  - **详情页与原生渠道一致**：点击后在右侧主内容区打开不透明页面（不压暗侧栏、不遮挡顶部积分条，尺寸与原生 `.dim-jh-panel` 对齐），并隐藏原生主面板与原生选中高亮；支持「账号管理 / 可用模型」双 Tab、摘要指标（账号可用数 / 积分 / 今日签到）、账号卡片（积分、近期临期、刷新时间、签到状态）、添加账号折叠表单、渠道启用开关、模型搜索与 `provider/model` 复制展示。
+  - 点击左侧任意原生渠道行会自动关闭第三方详情并恢复原生选中状态；渠道停用或全部账号停用时会实时移入「已关闭」分组。
+  - 交互保留：凭据添加、Meoo 浏览器 OAuth + 网页 Cookie / API Key 双入口、FreeCode 设备码登录、单账号/本渠道一键领取、刷新积分、启停、删除与模型列表。
 - `scripts/import-dumate-desktop.mjs`：百度搭子桌面版凭据一键导入脚本，同时支持 `--url`、`--label`、`--admin-key` / `--admin-key-file` / 环境变量 `CODEARTS2API_ADMIN_KEY`。
-- `patch_extra_channels.mjs`：在 `codearts2api-friend` 源码根目录应用补丁（复制新增源码/脚本 + 插入 `server.ts` 注册、`/admin/extra/api` 路由、`/callback` 与 `/oauth/callback`、Dockerfile vendor 复制与 `DEVECO_PUBLIC_CALLBACK_PORT=18720`、DevEco `httpCallback`、前端挂载）。
+- `patch_extra_channels.mjs`：在 `codearts2api-friend` 源码根目录应用补丁（复制新增源码/脚本 + 插入 `server.ts` 注册、`/admin/extra/api` 路由、`/callback` 与 `/oauth/callback`、Dockerfile vendor 复制与 `DEVECO_PUBLIC_CALLBACK_PORT=18720`、DevEco `httpCallback` 与 rail 排序配合、前端挂载）。
 
 ## 使用
 
 ```bash
 node patch_extra_channels.mjs <codearts2api-friend 根目录>
 cd <codearts2api-friend 根目录>
-docker build -t codearts2api:friend-merged-r8 .
+docker build -t codearts2api:friend-merged-r9 .
 ```
 
 生产的启动参数需保留原端口/卷/环境变量（`DEVECO_PUBLIC_CALLBACK_PORT=18720`）。百度搭子桌面版导入：

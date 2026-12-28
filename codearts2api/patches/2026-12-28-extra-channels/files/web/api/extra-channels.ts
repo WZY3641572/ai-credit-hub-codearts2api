@@ -75,6 +75,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const getExtraProviders = () => request<{ providers: ExtraProviderSummary[] }>("/providers")
 
+export const updateExtraSettings = (id: ExtraProviderId, enabled: boolean) =>
+  request<{ ok: boolean; enabled: boolean }>(`/providers/${id}/settings`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  })
+
 export const getExtraAccounts = (id: ExtraProviderId) =>
   request<{ provider: string; accounts: ExtraAccount[]; models: Array<{ id: string; name: string; vision?: boolean }> }>(`/providers/${id}/accounts`)
 

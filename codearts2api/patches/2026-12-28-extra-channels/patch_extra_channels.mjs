@@ -164,6 +164,19 @@ patchFile("src/modules/deveco/deveco.service.ts", "async function httpCallback",
   return out
 })
 
+// 4.5) DevEco rail 入口不再强制固定在分组末尾，交由 ExtraChannels 统一按分组与拼音顺序排列
+const devecoChannelsFile = join(root, "web/pages/channels/DevEcoChannels.tsx")
+if (existsSync(devecoChannelsFile)) {
+  const text = readFileSync(devecoChannelsFile, "utf8")
+  const next = text
+    .replaceAll("container.parentElement !== target || target.lastElementChild !== container", "container.parentElement !== target")
+    .replaceAll("container.parentElement !== next || next.lastElementChild !== container", "container.parentElement !== next")
+  if (next !== text) {
+    writeFileSync(devecoChannelsFile, next, "utf8")
+    console.log("+ 已修改 web/pages/channels/DevEcoChannels.tsx（rail 排序交由统一排序器）")
+  }
+}
+
 // 5) 前端挂载
 patchFile("web/pages/channels/index.tsx", "ExtraChannels", (text) => {
   let out = insertAfter(
