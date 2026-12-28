@@ -3,6 +3,7 @@
 ## 内容
 
 - `files/src/modules/extra-channels/`：四个渠道的账号、余额/积分、一键领取、对话流与管理 API。
+  - 通用 OpenAI 兼容 SSE 适配器（`extra-channels-llm-adapter.ts`）调用 `consumeOpenAiSse` 时显式传入 `firstTokenTimeoutMs: 120000`、`chunkTimeoutMs: 120000` 并透传 `maxTokens`，修复百度搭子 / Meoo 等流式输出在首片之后报 `sse chunk timeout after undefinedms` 的问题。
   - `lingxi`：复用开源 `dsh-plugin-lingxi` 的 HTTP 对话协议（`vendor/lingxi/lingxi-http.js`），14 个模型，Cookie 只需 `kso_sid` / `wps_sid` / `uid`；成长计划每日登录奖励走 `POST /api/public/v1/growth_plan/tasks/daily_check_in/claim`，不把 `incomplete` 任务当可领取。
   - `dumate`：网页 Cookie（`BDUSS`）→ gateway token → OpenAI 流式对话；额度来自 `quota_overview`；每日签到同时覆盖**网页端**（`loginBonus`，+200）与**PC 端**（`console.bce.baidu.com/api/dumate/points/loginBonus`，+300）。PC 端签到需要真实桌面端设备标识与版本：`scripts/import-dumate-desktop.mjs` 会从本机 DuMate 客户端目录（`%APPDATA%/qianfan-desktop-app`）读取 `auth.json` + `.cookie-key`（AES-256-GCM 解密）、`device_id.json` 与 `app.json`，自动提交 Cookie + `deviceId` + `clientVersion`（不打印任何敏感值）。
   - `meoo`：支持三种绑定方式：
@@ -20,7 +21,7 @@
 ```bash
 node patch_extra_channels.mjs <codearts2api-friend 根目录>
 cd <codearts2api-friend 根目录>
-docker build -t codearts2api:friend-merged-r7 .
+docker build -t codearts2api:friend-merged-r8 .
 ```
 
 生产的启动参数需保留原端口/卷/环境变量（`DEVECO_PUBLIC_CALLBACK_PORT=18720`）。百度搭子桌面版导入：

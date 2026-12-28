@@ -313,7 +313,12 @@ export function createExtraChannelsLlmAdapter(options: { service: ExtraChannelsS
         const code = response.status === 401 || response.status === 403 ? "AUTH" : response.status === 429 ? "RATE_LIMIT" : "SERVER"
         throw new LlmError(`${provider}: HTTP ${response.status} ${detail.slice(0, 220)}`, code as any, { status: response.status })
       }
-      yield* compat.consumeOpenAiSse(response, { signal: request.signal }, { label: provider })
+      yield* compat.consumeOpenAiSse(response, { signal: request.signal }, {
+        label: provider,
+        firstTokenTimeoutMs: 120_000,
+        chunkTimeoutMs: 120_000,
+        ...(typeof request.maxTokens === "number" && request.maxTokens > 0 ? { maxTokens: request.maxTokens } : {}),
+      })
     }
 
     private async *streamFreeCode(account: any, request: any): AsyncGenerator<any> {
