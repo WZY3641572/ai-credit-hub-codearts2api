@@ -172,7 +172,10 @@ replaceOnce(
         }
         // ${MARK}（2026-12-25）：已有会话优先粘住所属账号（避免轮询换号把同一对话
         // 拆成多个会话）；新会话按账号轮转起点，多账号逐会话分布而不是恒钉第一个。
-        // 账号+模型失败后进入 5 分钟冷却，新会话优先健康账号（全冷却时仍按原序兜底重试）。
+        // 账号+模型失败后进入 5 分钟冷却，新会话只使用健康账号。
+        // 2026-12-28：冷却中的账号不再参与本轮/兜底重试 —— 原来全冷却时按原序兜底，
+        // 会被聚合层每 30~60s 重新撞一次上游、失败后续期 5 分钟冷却，形成自我维持的
+        // 限流循环。全部账号都在冷却时直接返回限流错误（不碰上游），由上层切换候选。
         const c2aCooldown = this.doubaoAccountCooldown ?? (this.doubaoAccountCooldown = new Map());
         const c2aCooldownKey = (accountId) => String(accountId) + '\\u0000' + remote.key;
         const c2aNow = Date.now();
@@ -191,11 +194,13 @@ replaceOnce(
         } else if (preferredIndex < 0 && rawSlots.length > 1) {
             const start = (this.doubaoAccountCursor ?? 0) % rawSlots.length;
             this.doubaoAccountCursor = (start + 1) % rawSlots.length;
-            const rotated = [...rawSlots.slice(start), ...rawSlots.slice(0, start)];
-            const healthy = rotated.filter((slot) => (c2aCooldown.get(c2aCooldownKey(slot.accountId)) ?? 0) <= c2aNow);
-            const cooling = rotated.filter((slot) => (c2aCooldown.get(c2aCooldownKey(slot.accountId)) ?? 0) > c2aNow);
-            slots = [...healthy, ...cooling];
-        }`,
+            slots = [...rawSlots.slice(start), ...rawSlots.slice(0, start)];
+        }
+        const c2aHealthySlots = slots.filter((slot) => (c2aCooldown.get(c2aCooldownKey(slot.accountId)) ?? 0) <= c2aNow);
+        if (c2aHealthySlots.length === 0) {
+            throw new LlmError('豆包：所有可用账号均在限流中（冷却中，稍后自动恢复，无需重新登录）', 'RATE_LIMIT');
+        }
+        slots = c2aHealthySlots;`,
 )
 
 // ⑤ 缓存键用逻辑会话键（不再退化成 accountId+'-' 单槽）。

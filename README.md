@@ -1,7 +1,7 @@
 # ai-credit-hub-codearts2api
 
 把多个 AI 平台每天签到领到的积分 / 额度集中管起来，并以统一的 OpenAI 兼容接口对外提供；
-同时给 [codearts2api](https://github.com/zhuweiyou/codearts2api) 加上三组二次开发补丁：**「智能签到」**（每天随机 3 个时段、下午 / 晚上只补失败渠道）、**「调用均衡」**（渠道间临期积分优先 + 渠道内账号轮询）与 **「会话复用」**（豆包轮询不再批量新建对话 + slots 型渠道账号轮换）。
+同时给 [codearts2api](https://github.com/zhuweiyou/codearts2api) 加上四组二次开发补丁：**「智能签到」**（每天随机 3 个时段、下午 / 晚上只补失败渠道）、**「调用均衡」**（渠道间临期积分优先 + 渠道内账号轮询）、**「会话复用」**（豆包轮询不再批量新建对话 + slots 型渠道账号轮换）与 **「聚合容错」**（429/403 错误分级冷却、指数退避、全账号冷却快速失败，减少无效重试）。
 
 > 本仓库是**纯净版**：不含任何真实账号、Cookie、API Key、数据库、日志或内部部署数据；所有配置都在部署时通过环境变量或页面录入。
 
@@ -9,7 +9,7 @@
 
 | 组件 | 来源 | 作用 |
 | --- | --- | --- |
-| **codearts2api 增强**（主力） | 上游 [codearts2api](https://github.com/zhuweiyou/codearts2api)（官方镜像 `ghcr.io/zhuweiyou/codearts2api:latest`）+ 本仓库 `codearts2api/patches/` | 多渠道账号池 + 本机 OpenAI 兼容网关。打上「智能签到」补丁后自动签到支持 1~3 个时刻、补签只补当天失败的渠道、`baizhi` 不再误触发 8 小时 429；打上「调用均衡」补丁后直连 `provider/model` 也会按临期积分跨渠道调度、池式渠道与 slots 型渠道的账号轮流使用；打上「会话复用」补丁后豆包重复/轮询调用复用同一上游会话而不是批量新建对话 |
+| **codearts2api 增强**（主力） | 上游 [codearts2api](https://github.com/zhuweiyou/codearts2api)（官方镜像 `ghcr.io/zhuweiyou/codearts2api:latest`）+ 本仓库 `codearts2api/patches/` | 多渠道账号池 + 本机 OpenAI 兼容网关。打上「智能签到」补丁后自动签到支持 1~3 个时刻、补签只补当天失败的渠道、`baizhi` 不再误触发 8 小时 429；打上「调用均衡」补丁后直连 `provider/model` 也会按临期积分跨渠道调度、池式渠道与 slots 型渠道的账号轮流使用；打上「会话复用」补丁后豆包重复/轮询调用复用同一上游会话而不是批量新建对话；打上「聚合容错」补丁后候选失败按类型分级冷却、连续失败指数退避，全账号冷却时快速失败不撞上游 |
 | **AI Credits Hub + New API**（辅助） | 本仓库 `hub/` + `deploy/`（New API 使用开源镜像 `calciumion/new-api`） | 29 个 AI 平台账号模块、签到引擎桥接（`dsh-checkin-all` 1.5.15，14 个平台）、余额 / 消耗统计、一键输出 OpenAI API、特殊平台兼容（智谱 `ZhipuV4` / MiniMax 设备码 / OfficeAce 华为云 OAuth） |
 | **调试 / 验证脚本** | 本仓库 `scripts/` | 逐渠道体检（余额 → 签到 → 模型 → 真实对话）、网关模型测试、RPC 调试、极验点选验证码求解客户端、百智云点选验证码全自动领取 |
 
@@ -23,6 +23,7 @@
 - **临期积分优先**：`aggregate.setOrderMode = expiry` 让 `aggregate/*` 聚合模型按积分到期时间升序选用账号；配合 `C2A_AUTO_ROUTE_DIRECT_MODELS=1`，调用方写死的直连 `provider/model` 也会自动并入聚合路由（顺序请求 → 先烧最快到期的积分；并发 → 在途最少自动分散到其它渠道）。
 - **渠道内账号轮询**：池式渠道（raccoon / minimax / magicrew / zcode 等）按「最久未用优先」在候选账号间轮换；buddy / workbuddy / trae 等沿用 `BuddyBalanceSelector` 档内轮转（imminent > expiring > permanent）；slots 型 `monkeycode` / `monkeycodeintl` / `qurwork` / `baizhi` 由 `2026-12-25` 补丁按请求轮换槽位起点。
 - **有状态渠道会话复用**：豆包适配器支持稳定逻辑会话指纹（优先用显式 `sessionId`，缺失时用 `system + 首条 user` 摘要）、逐消息前缀校验与账号粘性；重复探针 / 重试复用同一上游会话，不再每轮新建；多账号新会话轮转，账号+模型失败后冷却 5 分钟自动避开，恢复后继续参与轮询。
+- **聚合路由容错**：聚合候选失败按 `auth / rate / quota / other` 分级冷却；豆包 `710022002` / `710022004` 与 trae `403 AUTH` 正确归类，30 分钟记忆窗口内连续失败指数退避（`rate` 60s → 120s → 240s → 300s，`auth` 2 小时），并尊重上游 `Retry-After`（上限 30 分钟）；豆包全账号冷却时直接返回 `RATE_LIMIT` 不碰上游，由聚合层切换下一候选。
 - **验证码辅助**：极验 v4 文字点选识别客户端（`captcha_solver.mjs`）；百智云「点选图形」验证码全自动领取（CDP + 网关视觉模型，`baizhi_auto_claim.mjs`）。
 
 ## 目录结构
@@ -46,9 +47,12 @@
 │       │   ├── patch_pool_roundrobin.mjs     # 渠道内 LRU 轮询（account-pool.js / credential-resolver.js）
 │       │   ├── patch_direct_aggregate.mjs    # 直连模型 → aggregate/<规范模型> 改写（opt-in env）
 │       │   └── README.md
-│       └── 2026-12-25-session-reuse-slots/   # 豆包会话复用 + slots 型渠道账号轮询
-│           ├── patch_doubao_session_reuse.mjs # 逻辑会话指纹 / 前缀校验 / 账号粘性 / 失败冷却
-│           ├── patch_slots_roundrobin.mjs     # monkeycode/qurwork/baizhi slots 槽位轮换
+│       ├── 2026-12-25-session-reuse-slots/   # 豆包会话复用 + slots 型渠道账号轮询
+│       │   ├── patch_doubao_session_reuse.mjs # 逻辑会话指纹 / 前缀校验 / 账号粘性 / 失败冷却（12-28 更新：全冷却快速失败）
+│       │   ├── patch_slots_roundrobin.mjs     # monkeycode/qurwork/baizhi slots 槽位轮换
+│       │   └── README.md
+│       └── 2026-12-28-aggregate-resilience/   # 聚合路由容错（429/403 分级冷却、指数退避、全冷却快速失败）
+│           ├── patch_aggregate_resilience.mjs # 错误分类 / 失败记忆指数退避 / Retry-After 下限
 │           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)
@@ -89,6 +93,7 @@ docker exec codearts2api cat /data/admin-key
 - 打「智能签到」补丁：`docs/04` 第 2 节（两个 patch 脚本 + `docker cp` 写回 + 重启）。
 - 打「调用均衡」补丁（渠道内账号轮询 + 直连模型自动临期聚合）：`docs/04` 第 2.5 节（两个 patch 脚本 + `docker cp` 写回 + 带 `C2A_AUTO_ROUTE_DIRECT_MODELS=1` 重启）。
 - 打「会话复用 + slots 轮询」补丁（豆包不批量新建对话、monkeycode/qurwork/baizhi 多账号轮换）：`docs/04` 第 2.6 节。
+- 打「聚合路由容错」补丁（429/403 分级冷却、指数退避、豆包全账号冷却快速失败）：`docs/04` 第 2.7 节。
 - 写入随机 3 时段时刻表：
 
   ```bash

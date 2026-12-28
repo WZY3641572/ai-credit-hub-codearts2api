@@ -117,6 +117,23 @@ docker run -d --name codearts2api ... -e C2A_AUTO_ROUTE_DIRECT_MODELS=1 ...
 - 保持上游行为：缓存 TTL 仍为 30 分钟；显式 `sessionId` 调用方式不变；`BAIZHI / QURWORK / MONKEYCODE` 的失败重试与账号池语义不变。
 - 回滚：换回未打这两个补丁的旧镜像 / 旧文件备份并重启（建议切换前保留旧容器以便秒级回滚）。
 
+## 2.7 聚合路由容错补丁（2026-12-28）
+
+补丁位于 [`codearts2api/patches/2026-12-28-aggregate-resilience/`](../codearts2api/patches/2026-12-28-aggregate-resilience/README.md)，并同步更新了 [`2026-12-25-session-reuse-slots/patch_doubao_session_reuse.mjs`](../codearts2api/patches/2026-12-25-session-reuse-slots/README.md)。
+
+| 根因 | 修法 |
+| --- | --- |
+| 豆包 `710022002`「当前服务访问频繁」被归为 `other` 只冷却 30s；trae `status=403 / code=AUTH / access_rejected [U002]` 未命中 `HTTP 403` 正则也只冷却 30s | `patch_aggregate_resilience.mjs` 补全 `auth` / `rate` 正则：前者 2 小时冷却，后者 60s 起指数退避封顶 5 分钟 |
+| 旧退避判据 `prev.until > now` 在冷却到期后必为假，`hits` 归 1，永远停在首档 | 改为 30 分钟失败记忆窗口 `lastFailAt` 内累加 `hits`，冷却到期后再失败继续升档；候选成功后清零 |
+| 上游返回 `providerRetryAfterMs` 时未采用 | 冷却时间取 `max(当前档位, min(Retry-After, 30 分钟))`，只抬高不缩短 |
+| 豆包全部账号处于冷却时仍按原序兜底请求上游，失败后续期冷却，聚合层 30~60 秒后再撞一次 | 豆包补丁只把健康槽位交给请求循环；全冷却时直接抛 `RATE_LIMIT`（不碰上游、不续期），由聚合层快速切换候选并退避 |
+
+- 应用顺序：在 `pnpm prune --prod` 之前先执行更新版 `patch-doubao-session-reuse.mjs`，再执行 `patch-aggregate-resilience.mjs`；两个脚本均幂等并要求锚点唯一，上游结构变化会直接失败。
+- 未改动：临期积分优先（`expiry` 排序）、渠道内账号轮询、候选排序因子、`c2aAggregateMaxAttempts = 3`，以及签到 / 验证码 / 会话复用逻辑。
+- 验证结果（沙箱 + 现网）：豆包候选连续第 1/2/3 次失败分别记录冷却 60s / 120s / 240s；120 秒后全账号冷却时约 2.8 秒内快速返回 `RATE_LIMIT`；冷却窗口内请求直接跳过豆包并 200 返回；现网 `/healthz`、`/v1/models`、真实 `workbuddy/deepseek-v4.1-flash` 请求（自动改写为 `aggregate/deepseek-v4-1-flash`）均 200，登录态与账号池保持不变。
+- 边界：补丁减少的是无效重试与候选切换耗时，不改变模型本身推理/输出速度。若客户端单轮输出上万 token，生成耗时仍由模型决定，应同时调整客户端任务超时、并发或单轮输出预算。
+- 回滚：换回切换前保留的旧容器 / 旧镜像并启动。
+
 ## 3. 配置「随机 3 时段 + 补签只补失败」
 
 通过 Jet Hub RPC 写入（`CODEARTS_ADMIN_KEY` 就是 `/data/admin-key`）：
