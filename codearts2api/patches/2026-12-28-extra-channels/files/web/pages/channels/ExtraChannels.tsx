@@ -9,6 +9,7 @@ import { createPortal } from "react-dom"
 import {
   addExtraAccount,
   cancelFreeCodeLogin,
+  cancelMeooLogin,
   claimExtraAccount,
   claimExtraProvider,
   deleteExtraAccount,
@@ -16,11 +17,14 @@ import {
   getExtraModels,
   getExtraProviders,
   pollFreeCodeLogin,
+  pollMeooLogin,
   refreshExtraAccount,
   startFreeCodeLogin,
+  startMeooLogin,
   updateExtraAccount,
   type ExtraAccount,
   type ExtraFreeCodeLoginState,
+  type ExtraMeooLoginState,
   type ExtraModel,
   type ExtraProviderId,
   type ExtraProviderSummary,
@@ -93,6 +97,7 @@ export function ExtraChannels() {
   const [label, setLabel] = useState("")
   const [credential, setCredential] = useState("")
   const [freeLogin, setFreeLogin] = useState<ExtraFreeCodeLoginState | null>(null)
+  const [meooLogin, setMeooLogin] = useState<ExtraMeooLoginState | null>(null)
   const [host, setHost] = useState<HTMLElement | null>(null)
   const panelHost = useChannelLayoutHost()
   const panelRef = useRef<HTMLDivElement | null>(null)
@@ -178,6 +183,28 @@ export function ExtraChannels() {
     return () => window.clearInterval(timer)
   }, [freeLogin, openId, loadDetail, loadProviders])
 
+  // Meoo 浏览器 OAuth 授权轮询。
+  useEffect(() => {
+    if (!meooLogin || meooLogin.status !== "waiting") return
+    const timer = window.setInterval(async () => {
+      try {
+        const state = await pollMeooLogin()
+        setMeooLogin((prev) => ({ ...(prev ?? {}), ...state }))
+        if (state.status === "success") {
+          setMessage("Meoo 授权成功，账号已绑定")
+          setLabel("")
+          void loadProviders()
+          if (openId) void loadDetail(openId)
+        } else if (state.status === "error") {
+          setMessage(state.error ?? "Meoo 授权失败")
+        }
+      } catch (error: any) {
+        setMessage(String(error?.message ?? error))
+      }
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [meooLogin?.status, openId, loadDetail, loadProviders])
+
   const summaryOf = (id: ExtraProviderId) => providers.find((p) => p.id === id)
 
   const openPanel = (id: ExtraProviderId) => {
@@ -186,6 +213,7 @@ export function ExtraChannels() {
     setLabel("")
     setCredential("")
     setFreeLogin(null)
+    setMeooLogin(null)
   }
 
   const withBusy = async (fn: () => Promise<void>) => {
@@ -217,6 +245,15 @@ export function ExtraChannels() {
       const state = await startFreeCodeLogin(label)
       setFreeLogin(state)
       setMessage(`设备码：${state.userCode ?? ""}，请在浏览器打开授权页并确认`)
+    })
+  }
+
+  const onMeooLogin = () => {
+    void withBusy(async () => {
+      const state = await startMeooLogin(label)
+      setMeooLogin(state)
+      if (state.url) window.open(state.url, "_blank", "noopener,noreferrer")
+      setMessage("已打开 Meoo 授权页：在已登录 meoo.com 的浏览器中确认授权，回调后会自动绑定账号")
     })
   }
 
@@ -324,11 +361,50 @@ export function ExtraChannels() {
                         <div style={{ fontSize: 12, color: "#64748b" }}>Open 后在浏览器打开授权页确认设备码，凭据由后端 DPoP 直连保存，无需安装桌面客户端。</div>
                       )}
                     </div>
+                  ) : openId === "meoo" ? (
+                    <div>
+                      <div style={{ fontSize: 13, lineHeight: 1.7, marginBottom: 10 }}>
+                        <strong>浏览器 OAuth 授权登录（推荐）</strong>
+                        <div style={{ fontSize: 12, color: "#64748b", marginBottom: 8 }}>
+                          在已登录 meoo.com 的浏览器里打开授权页并同意，自动换取 token 并解析项目服务 AK，无需手工复制 API Key。
+                        </div>
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                          <input style={{ ...inputStyle, maxWidth: 260 }} placeholder="账号备注（可选）" value={label} onChange={(e) => setLabel(e.target.value)} />
+                          <button type="button" style={primaryBtn} disabled={busy} onClick={onMeooLogin}>
+                            浏览器授权登录
+                          </button>
+                          {meooLogin && meooLogin.status === "waiting" ? (
+                            <button type="button" style={btnStyle} onClick={() => void cancelMeooLogin().then(setMeooLogin)}>
+                              取消授权
+                            </button>
+                          ) : null}
+                        </div>
+                        {meooLogin && meooLogin.status === "waiting" && meooLogin.url ? (
+                          <div style={{ fontSize: 12, marginTop: 8, color: "#1d4ed8" }}>
+                            若浏览器没有自动打开，请手动打开：<a href={meooLogin.url} target="_blank" rel="noreferrer">Meoo 授权页</a>（{fmtTime(meooLogin.expiresAt)} 前有效）
+                          </div>
+                        ) : null}
+                      </div>
+                      <div style={{ borderTop: "1px dashed #cbd5e1", paddingTop: 10 }}>
+                        <div style={{ fontSize: 12, color: "#64748b", marginBottom: 6 }}>推荐：粘贴 Meoo 网页 Cookie（用于每日签到 + 积分，并自动解析项目服务 AK）；也可粘贴 API Key / 项目服务 AK：</div>
+                        <textarea
+                          style={{ ...inputStyle, minHeight: 64, fontFamily: "monospace", fontSize: 12 }}
+                          placeholder="粘贴 meoo.com 网页 Cookie（含 login_oneday_ticket / oneday_sid）或 meoo_ak_… API Key / meoo_project_service_v1.… 项目服务 AK"
+                          value={credential}
+                          onChange={(e) => setCredential(e.target.value)}
+                        />
+                        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                          <button type="button" style={primaryBtn} disabled={busy || !credential.trim()} onClick={onAdd}>
+                            添加并验证
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   ) : (
                     <div>
                       <textarea
                         style={{ ...inputStyle, minHeight: 72, fontFamily: "monospace", fontSize: 12 }}
-                        placeholder={openId === "lingxi" ? "粘贴灵犀 Cookie（含 kso_sid / wps_sid / uid）" : openId === "dumate" ? "粘贴 www.dumate.cn 登录 Cookie（含 BDUSS）" : "粘贴 meoo_ak_…（控制面 API Key）或 meoo_project_service_v1.… 项目服务 AK"}
+                        placeholder={openId === "lingxi" ? "粘贴灵犀 Cookie（含 kso_sid / wps_sid / uid）" : "粘贴 www.dumate.cn 网页 Cookie（含 BDUSS），或运行 scripts/import-dumate-desktop.mjs 导入桌面版 Cookie（含 bce-sessionid 与设备信息，可领 PC 端 300 积分）"}
                         value={credential}
                         onChange={(e) => setCredential(e.target.value)}
                       />
@@ -393,7 +469,7 @@ export function ExtraChannels() {
                   ))
                 )}
 
-                {openId === "lingxi" || openId === "dumate" ? (
+                {openId === "lingxi" || openId === "dumate" || openId === "meoo" ? (
                   <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
                     <button type="button" style={primaryBtn} disabled={busy || accounts.length === 0} onClick={() => void withBusy(async () => {
                       const r = await claimExtraProvider(openId)

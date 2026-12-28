@@ -3,9 +3,19 @@
  * 在 codearts2api 源码根目录应用「第三方渠道 + DevEco 回调修复」补丁。
  * 用法：node patch_extra_channels.mjs <codearts2api-friend 根目录>
  */
-import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+
+function copyDir(src, dst) {
+  mkdirSync(dst, { recursive: true })
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    const from = join(src, entry.name)
+    const to = join(dst, entry.name)
+    if (entry.isDirectory()) copyDir(from, to)
+    else if (entry.isFile()) copyFileSync(from, to)
+  }
+}
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(process.argv[2] ?? "")
@@ -35,9 +45,10 @@ function insertAfter(text, anchor, addition, label) {
   return text.slice(0, at) + addition + text.slice(at)
 }
 
-// 1) 新文件
-cpSync(join(here, "files", "src"), join(root, "src"), { recursive: true, force: true })
-cpSync(join(here, "files", "web"), join(root, "web"), { recursive: true, force: true })
+// 1) 新文件（逐文件复制，兼容部分 Windows Node 环境下 fs.cpSync 异常）
+copyDir(join(here, "files", "src"), join(root, "src"))
+copyDir(join(here, "files", "web"), join(root, "web"))
+if (existsSync(join(here, "scripts"))) copyDir(join(here, "scripts"), join(root, "scripts"))
 
 // 2) server.ts
 patchFile("src/server.ts", "createExtraChannelsLlmAdapter", (text) => {
@@ -85,6 +96,20 @@ patchFile("src/server.ts", "createExtraChannelsLlmAdapter", (text) => {
     res.redirect(302, \`https://cn.devecostudio.huawei.com/console/DevEcoCode/login\${result.ok ? "Success" : "Failed"}\`)
   }))`,
     "server callback route",
+  )
+  out = insertAfter(
+    out,
+    '    res.redirect(302, `https://cn.devecostudio.huawei.com/console/DevEcoCode/login${result.ok ? "Success" : "Failed"}`)\n  }))',
+    `
+
+  // Meoo 秒悟浏览器 OAuth PKCE 回调（公开；跳转 127.0.0.1:18720/oauth/callback，与主服务同端口）。
+  app.get("/oauth/callback", a(async (req, res) => {
+    const search = new URL(req.url ?? "/oauth/callback", "http://127.0.0.1").searchParams
+    const result = await extraChannels.handleMeooCallback(search)
+    res.status(result.status).type("html; charset=utf-8").setHeader("cache-control", "no-store")
+    res.send(result.html)
+  }))`,
+    "server oauth callback route",
   )
   return out
 })

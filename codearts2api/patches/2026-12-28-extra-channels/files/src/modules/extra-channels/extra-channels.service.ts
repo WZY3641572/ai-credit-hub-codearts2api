@@ -23,9 +23,30 @@ export const EXTRA_PROVIDERS: Array<{
 }> = [
   { id: "freecode", name: "FreeCode", credentialKind: "device", hint: "浏览器设备码登录（DPoP 直连），无需安装桌面客户端" },
   { id: "lingxi", name: "WPS 灵犀", credentialKind: "cookie", hint: "粘贴灵犀网页 Cookie（需含 kso_sid / wps_sid / uid）" },
-  { id: "meoo", name: "Meoo 秒悟", credentialKind: "apiKey", hint: "粘贴 meoo_ak_… 控制面 API Key（或 meoo_project_service_v1.… 项目服务 AK）" },
-  { id: "dumate", name: "百度搭子", credentialKind: "cookie", hint: "粘贴 www.dumate.cn 登录 Cookie（需含 BDUSS）" },
+  { id: "meoo", name: "Meoo 秒悟", credentialKind: "cookie", hint: "推荐粘贴 meoo.com 网页 Cookie（含 login_oneday_ticket / oneday_sid）用于每日签到与积分，并自动解析项目服务 AK；也支持浏览器 OAuth 授权或 meoo_ak_… API Key" },
+  { id: "dumate", name: "百度搭子", credentialKind: "cookie", hint: "粘贴网页 Cookie（BDUSS）或桌面版解密 Cookie（含 bce-sessionid，可领 PC 端 300 积分）；可用 scripts/import-dumate-desktop.mjs 从桌面版一键导入" },
 ]
+
+const MEOO_BASE = "https://meoo.com"
+const MEOO_CLIENT_ID = "meoo_app_tdWlRbpvAxN1EjmZ8XICxdTh"
+const MEOO_OAUTH_SCOPE = "cli.compat"
+const MEOO_CALLBACK_PATH = "/oauth/callback"
+const MEOO_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+
+const DUMATE_DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) qianfan-desktop-app/1.0.105 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
+const DUMATE_FALLBACK_VERSION = "1.0.105"
+
+interface MeooPendingLogin {
+  state: string
+  verifier: string
+  redirectUri: string
+  label: string
+  status: "waiting" | "success" | "error" | "cancelled"
+  createdAt: number
+  expiresAt: number
+  accountId?: string
+  error?: string
+}
 
 interface StoredAccount {
   id: string
@@ -119,6 +140,7 @@ export class ExtraChannelsService {
   private dumateTokens = new Map<string, { token: string; expiresAt: number }>()
   private freecodePending: { deviceCode: string; jwk: any; expiresAt: number; interval: number; userCode: string; verificationUriComplete: string; label: string } | null = null
   private freecodePollTimer: any = null
+  private meooPending: MeooPendingLogin | null = null
   private checkinTimer: any = null
   private lastAttemptAt = new Map<string, number>()
   private rotation: Record<string, number> = {}
@@ -234,7 +256,7 @@ export class ExtraChannelsService {
     }
   }
 
-  async addAccount(id: ExtraProviderId, input: { credential?: string; label?: string }): Promise<any> {
+  async addAccount(id: ExtraProviderId, input: { credential?: string; label?: string; deviceId?: string; clientVersion?: string }): Promise<any> {
     await this.ensureLoaded()
     const raw = String(input?.credential ?? "").trim()
     const label = String(input?.label ?? "").trim()
@@ -242,12 +264,18 @@ export class ExtraChannelsService {
 
     let account: StoredAccount
     if (id === "lingxi") account = await this.buildLingxiAccount(raw, label)
-    else if (id === "dumate") account = await this.buildDumateAccount(raw, label)
+    else if (id === "dumate") account = await this.buildDumateAccount(raw, label, { deviceId: String(input?.deviceId ?? "").trim(), clientVersion: String(input?.clientVersion ?? "").trim() })
     else if (id === "meoo") account = await this.buildMeooAccount(raw, label)
     else throw new Error("FreeCode 请使用设备码登录")
 
+    const saved = await this.saveResolvedAccount(id, account, label)
+    return { ok: true, account: this.redact(saved) }
+  }
+
+  private async saveResolvedAccount(id: ExtraProviderId, account: StoredAccount, label = ""): Promise<StoredAccount> {
     const list = this.providerState(id)
     const same = list.find((a) => a.meta?.identityKey && a.meta.identityKey === account.meta?.identityKey)
+    let saved = account
     if (same) {
       same.credential = account.credential
       same.meta = { ...same.meta, ...account.meta }
@@ -255,12 +283,12 @@ export class ExtraChannelsService {
       same.models = account.models
       same.enabled = true
       if (label) same.label = label
-      account = same
+      saved = same
     } else {
       list.push(account)
     }
     await this.persist()
-    return { ok: true, account: this.redact(account) }
+    return saved
   }
 
   async removeAccount(id: ExtraProviderId, accountId: string) {
@@ -311,8 +339,9 @@ export class ExtraChannelsService {
     }
     if (id === "dumate") {
       const cookie = String(account.credential.cookie ?? "")
-      const info = await this.fetchDumateUser(cookie)
-      const quota = await this.fetchDumateQuota(cookie)
+      const hasWeb = Boolean(cookieMap(cookie).BDUSS)
+      const info = hasWeb ? await this.fetchDumateUser(cookie) : { ok: true, name: "", uid: "", error: "" }
+      const quota = await this.fetchDumateQuota(account)
       const models = await this.fetchDumateModels(account)
       if (models.length > 0) account.models = models
       account.status = {
@@ -328,11 +357,44 @@ export class ExtraChannelsService {
       return
     }
     if (id === "meoo") {
+      if (account.credential.cookie) {
+        const user = await this.fetchMeooCookieUser(account.credential.cookie)
+        if (!user.ok) {
+          account.status = { ...(account.status ?? {}), ok: false, checkedAt: Date.now(), error: user.error || "Meoo 网页 Cookie 已失效，请重新从浏览器获取" }
+          return
+        }
+        const points = await this.fetchMeooCookiePoints(account.credential.cookie).catch(() => null)
+        if (!account.credential.serviceAk) await this.resolveMeooCookieGateway(account, user.userId).catch(() => null)
+        if (account.credential.serviceAk) {
+          try {
+            const models = await this.fetchMeooModels(account)
+            if (models.length > 0) account.models = models
+          } catch (error: any) {
+            account.meta = { ...(account.meta ?? {}), gatewayError: String(error?.message ?? error) }
+          }
+        }
+        const gatewayError = account.credential.serviceAk ? undefined : String(account.meta?.gatewayError || "未找到已开通 AI 服务的项目")
+        account.status = {
+          ...(account.status ?? {}),
+          ok: true,
+          checkedAt: Date.now(),
+          userName: user.userName || account.status?.userName,
+          credits: points?.available ?? account.status?.credits ?? null,
+          creditsUnit: "积分",
+          nextExpiryAt: points?.nextExpiryAt ?? account.status?.nextExpiryAt ?? null,
+          ...(gatewayError ? { error: `网页签到/积分可用；模型网关不可用：${gatewayError}` } : { error: undefined }),
+        }
+        return
+      }
       const models = await this.fetchMeooModels(account)
       if (models.length > 0) account.models = models
-      if (account.credential.apiKey) {
-        const points = await this.fetchMeooPoints(account)
-        account.status = { ...(account.status ?? {}), ok: true, checkedAt: Date.now(), credits: points?.available ?? null, creditsUnit: "积分", nextExpiryAt: points?.nextExpiryAt ?? null, error: undefined }
+      if (account.credential.apiKey || account.credential.refreshToken) {
+        try {
+          const points = await this.fetchMeooPoints(account)
+          account.status = { ...(account.status ?? {}), ok: true, checkedAt: Date.now(), credits: points?.available ?? null, creditsUnit: "积分", nextExpiryAt: points?.nextExpiryAt ?? null, error: undefined }
+        } catch (error: any) {
+          account.status = { ...(account.status ?? {}), ok: false, checkedAt: Date.now(), error: String(error?.message ?? error) }
+        }
       } else {
         account.status = { ...(account.status ?? {}), ok: true, checkedAt: Date.now(), error: undefined }
       }
@@ -556,23 +618,58 @@ export class ExtraChannelsService {
     }
   }
 
-  private async buildDumateAccount(raw: string, label: string): Promise<StoredAccount> {
+  /** 桌面端 / BCE 控制台通道头：领取 PC 端 300 积分必须带真实设备标识与客户端版本，且 POST 需 csrftoken。 */
+  private dumateConsoleHeaders(account: StoredAccount, extra: Record<string, string> = {}) {
+    const cookie = String(account.credential.cookie ?? "")
+    const csrf = cookieMap(cookie)["bce-user-info"] ?? ""
+    const base = "https://console.bce.baidu.com"
+    const version = String(account.credential.clientVersion || DUMATE_FALLBACK_VERSION)
+    const deviceId = String(account.credential.deviceId || account.meta?.deviceId || "")
+    return {
+      cookie,
+      "content-type": "application/json",
+      "x-requested-with": "XMLHttpRequest",
+      origin: base,
+      referer: `${base}/`,
+      "dumate-version": version,
+      "x-dumate-client-type": "desktop",
+      "x-dumate-device-id": deviceId,
+      "x-dumate-channel": "1064598n",
+      "user-agent": DUMATE_DESKTOP_UA,
+      accept: "application/json",
+      "accept-language": "zh-CN",
+      ...(csrf ? { csrftoken: csrf.replace(/^["']+|["']+$/g, "") } : {}),
+      ...extra,
+    }
+  }
+
+  private async buildDumateAccount(raw: string, label: string, extra: { deviceId?: string; clientVersion?: string } = {}): Promise<StoredAccount> {
     const cookie = canonicalCookie(raw)
     const map = cookieMap(cookie)
-    if (!map.BDUSS) throw new Error("Cookie 缺少 BDUSS，请先在 www.dumate.cn 登录百度账号")
+    const hasWeb = Boolean(map.BDUSS)
+    const hasConsole = Boolean(map["bce-sessionid"] || map["bce-long-term-sessionid"])
+    if (!hasWeb && !hasConsole) throw new Error("Cookie 缺少 BDUSS 或 bce-sessionid，请提供网页登录 Cookie 或桌面版解密 Cookie")
+    const deviceId = /^1\|[a-z]+\./i.test(String(extra.deviceId ?? "")) ? String(extra.deviceId) : `1|windows.${randomBytes(32).toString("hex")}`
+    const clientVersion = String(extra.clientVersion ?? "").trim() || DUMATE_FALLBACK_VERSION
+    const identitySource = map.BDUSS || map["bce-sessionid"] || map["bce-long-term-sessionid"] || cookie
     const account: StoredAccount = {
       id: randomUUID().slice(0, 8),
       label: label || `百度搭子 ${this.providerState("dumate").length + 1}`,
-      credential: { cookie },
+      credential: { cookie, deviceId, clientVersion },
       enabled: true,
       addedAt: Date.now(),
-      meta: { identityKey: `dumate:${createHash("sha1").update(map.BDUSS).digest("hex").slice(0, 16)}` },
+      meta: { identityKey: `dumate:${createHash("sha1").update(identitySource).digest("hex").slice(0, 16)}`, deviceId },
     }
-    const info = await this.fetchDumateUser(cookie)
-    if (!info.ok) throw new Error(info.error || "Cookie 已失效，请重新登录百度搭子")
-    account.meta.userName = info.name
-    if (info.uid) account.meta.uid = info.uid
-    account.label = label || info.name || account.label
+    if (hasWeb) {
+      const info = await this.fetchDumateUser(cookie)
+      if (!info.ok) throw new Error(info.error || "Cookie 已失效，请重新登录百度搭子")
+      account.meta.userName = info.name
+      if (info.uid) account.meta.uid = info.uid
+      account.label = label || info.name || account.label
+    } else {
+      const quota = await this.fetchDumateQuota(account)
+      if (!quota.ok) throw new Error(quota.error || "桌面版 Cookie 已失效，请在百度搭子桌面端重新登录")
+    }
     await this.refreshAccountInternal("dumate", account)
     return account
   }
@@ -589,9 +686,11 @@ export class ExtraChannelsService {
     }
   }
 
-  private async fetchDumateQuota(cookie: string) {
-    let r = await fetchJson("https://console.bce.baidu.com/api/dumate/points/quota_overview?clientType=desktop&timezone=Asia%2FShanghai&ignoreLoginBonus=true", { headers: this.dumateHeaders(cookie) })
-    if (!r.ok) r = await fetchJson("https://www.dumate.cn/api/dumate/points/quota_overview?clientType=desktop&timezone=Asia%2FShanghai&ignoreLoginBonus=true", { headers: this.dumateHeaders(cookie) })
+  private async fetchDumateQuota(account: StoredAccount) {
+    const cookie = String(account.credential.cookie ?? "")
+    const path = "/api/dumate/points/quota_overview?clientType=desktop&timezone=Asia%2FShanghai&ignoreLoginBonus=true"
+    let r = await fetchJson(`https://console.bce.baidu.com${path}`, { headers: this.dumateConsoleHeaders(account) })
+    if (!r.ok || r.json?.success === false) r = await fetchJson(`https://www.dumate.cn${path}`, { headers: this.dumateHeaders(cookie) })
     if (!r.ok || r.json?.success === false) return { ok: false, remaining: 0, nextExpiryAt: 0, error: String(r.json?.message ?? `HTTP ${r.status}`) }
     const result = r.json?.result ?? {}
     const raw = [...(Array.isArray(result.subscription) ? result.subscription : []), ...(Array.isArray(result.incremental) ? result.incremental : [])]
@@ -643,53 +742,162 @@ export class ExtraChannelsService {
     return null
   }
 
-  async claimDumate(account: StoredAccount) {
-    const cookie = String(account.credential.cookie ?? "")
-    const statusRes = await fetchJson("https://www.dumate.cn/api/dumate/points/loginBonusInfo", { headers: this.dumateHeaders(cookie) })
-    if (!statusRes.ok || statusRes.json?.success === false) {
-      return { ok: false, message: `读取签到状态失败（HTTP ${statusRes.status}）`, error: String(statusRes.json?.message ?? "") }
+  private static dumateMessage(json: any, text: string): string {
+    const m = json?.message
+    if (typeof m === "string") return m
+    if (m && typeof m === "object") return Object.values(m).filter((x) => typeof x === "string").join(" ")
+    return String(json?.error ?? text ?? "").slice(0, 160)
+  }
+
+  /** PC / console 端签到（+300 积分）：真实设备头 + csrftoken，POST 幂等。 */
+  private async claimDumateConsole(account: StoredAccount, today: string) {
+    const base = "https://console.bce.baidu.com"
+    const path = "/api/dumate/points/loginBonusInfo"
+    const statusRes = await fetchJson(`${base}${path}`, { headers: this.dumateConsoleHeaders(account) })
+    if (!statusRes.ok || statusRes.json?.success === false || statusRes.json?.code !== 0) {
+      return { side: "PC端", ok: false, already: false, claimed: false, points: 0, message: ExtraChannelsService.dumateMessage(statusRes.json, statusRes.text) || `HTTP ${statusRes.status}` }
     }
     const info = statusRes.json?.result ?? {}
     const days: string[] = Array.isArray(info.signInDays) ? info.signInDays.filter((d: any) => typeof d === "string") : []
-    const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-    if (info.hasIssued === true || days.includes(today)) {
-      return { ok: true, already: true, points: 0, message: info.issuedToast || "今日已签到" }
-    }
+    if (info.hasIssued === true || days.includes(today)) return { side: "PC端", ok: true, already: true, claimed: false, points: 0, message: "今日已领" }
     const before = num(info.totalPoints) ?? 0
-    const claim = await fetchJson("https://console.bce.baidu.com/api/dumate/points/loginBonus", {
+    const claim = await fetchJson(`${base}/api/dumate/points/loginBonus`, {
       method: "POST",
-      headers: this.dumateHeaders(cookie, { "content-type": "application/json" }),
+      headers: this.dumateConsoleHeaders(account, { "content-type": "application/json" }),
       body: "{}",
     })
-    if (!claim.ok || claim.json?.success === false) {
-      return { ok: false, message: `签到失败（HTTP ${claim.status}）`, error: String(claim.json?.message ?? claim.text?.slice(0, 120)) }
+    if (!claim.ok || claim.json?.success === false || (claim.json?.code !== undefined && claim.json?.code !== 0)) {
+      return { side: "PC端", ok: false, already: false, claimed: false, points: 0, message: ExtraChannelsService.dumateMessage(claim.json, claim.text) || `HTTP ${claim.status}` }
     }
-    const afterRes = await fetchJson("https://www.dumate.cn/api/dumate/points/loginBonusInfo", { headers: this.dumateHeaders(cookie) })
+    const afterRes = await fetchJson(`${base}${path}`, { headers: this.dumateConsoleHeaders(account) })
     const after = afterRes.json?.result ?? {}
     const delta = Math.max(0, (num(after.totalPoints) ?? before) - before)
-    const toastPoints = Number((/已领取\s*(\d+)/.exec(String(after.issuedToast ?? "")) ?? [])[1] ?? 0) || 0
-    const points = delta > 0 ? delta : toastPoints
-    return { ok: true, already: false, granted: true, points, message: points > 0 ? `签到成功，+${points} 积分` : "签到成功" }
+    const toastPoints = Number((/已领取\s*(\d+)/.exec(String(after.issuedToast ?? info.issuedToast ?? "")) ?? [])[1] ?? 0) || 0
+    return { side: "PC端", ok: true, already: false, claimed: true, points: delta > 0 ? delta : toastPoints, message: "签到成功" }
+  }
+
+  /** 网页端签到（+200 积分）：BDUSS + web 头；POST 幂等。 */
+  private async claimDumateWeb(account: StoredAccount, today: string) {
+    const cookie = String(account.credential.cookie ?? "")
+    for (const base of ["https://www.dumate.cn", "https://dumate.baidu.com"]) {
+      const statusRes = await fetchJson(`${base}/api/dumate/points/loginBonusInfo`, { headers: this.dumateHeaders(cookie) })
+      if (!statusRes.ok || statusRes.json?.success === false) {
+        if (base.endsWith("baidu.com")) return { side: "网页端", ok: false, already: false, claimed: false, points: 0, message: ExtraChannelsService.dumateMessage(statusRes.json, statusRes.text) || `HTTP ${statusRes.status}` }
+        continue
+      }
+      const info = statusRes.json?.result ?? {}
+      const days: string[] = Array.isArray(info.signInDays) ? info.signInDays.filter((d: any) => typeof d === "string") : []
+      if (info.hasIssued === true || days.includes(today)) return { side: "网页端", ok: true, already: true, claimed: false, points: 0, message: "今日已领" }
+      const before = num(info.totalPoints) ?? 0
+      const claim = await fetchJson(`${base}/api/dumate/points/loginBonus`, {
+        method: "POST",
+        headers: this.dumateHeaders(cookie, { "content-type": "application/json", origin: base, referer: `${base}/app` }),
+        body: "{}",
+      })
+      if (!claim.ok || claim.json?.success === false) {
+        return { side: "网页端", ok: false, already: false, claimed: false, points: 0, message: ExtraChannelsService.dumateMessage(claim.json, claim.text) || `HTTP ${claim.status}` }
+      }
+      const afterRes = await fetchJson(`${base}/api/dumate/points/loginBonusInfo`, { headers: this.dumateHeaders(cookie) })
+      const after = afterRes.json?.result ?? {}
+      const delta = Math.max(0, (num(after.totalPoints) ?? before) - before)
+      const toastPoints = Number((/已领取\s*(\d+)/.exec(String(after.issuedToast ?? info.issuedToast ?? "")) ?? [])[1] ?? 0) || 0
+      return { side: "网页端", ok: true, already: false, claimed: true, points: delta > 0 ? delta : toastPoints, message: "签到成功" }
+    }
+    return { side: "网页端", ok: false, already: false, claimed: false, points: 0, message: "网页端不可达" }
+  }
+
+  async claimDumate(account: StoredAccount) {
+    const cookie = String(account.credential.cookie ?? "")
+    const map = cookieMap(cookie)
+    const hasConsole = Boolean(map["bce-sessionid"] || map["bce-long-term-sessionid"])
+    const hasWeb = Boolean(map.BDUSS)
+    const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+    const sides: Array<{ side: string; ok: boolean; already: boolean; claimed: boolean; points: number; message: string }> = []
+    if (hasConsole) sides.push(await this.claimDumateConsole(account, today))
+    if (hasWeb) sides.push(await this.claimDumateWeb(account, today))
+    if (sides.length === 0) return { ok: false, already: false, points: 0, message: "Cookie 缺少 BDUSS 与 bce-sessionid，无法签到", error: "missing cookies" }
+    const okSides = sides.filter((s) => s.ok)
+    const failedSides = sides.filter((s) => !s.ok)
+    if (okSides.length === 0) {
+      return { ok: false, already: false, points: 0, message: `签到失败：${sides.map((s) => `${s.side} ${s.message}`).join("；")}`, error: sides.map((s) => `${s.side}:${s.message}`).join("; ") }
+    }
+    const claimedSides = okSides.filter((s) => s.claimed)
+    const points = claimedSides.reduce((sum, s) => sum + (Number(s.points) || 0), 0)
+    const already = claimedSides.length === 0 && okSides.every((s) => s.already)
+    const parts: string[] = []
+    if (claimedSides.length > 0) parts.push(`${claimedSides.map((s) => s.side).join("、")}签到成功${points > 0 ? `，+${points} 积分` : ""}`)
+    const alreadySides = okSides.filter((s) => s.already)
+    if (alreadySides.length > 0) parts.push(`${alreadySides.map((s) => s.side).join("、")}今日已领`)
+    if (failedSides.length > 0) parts.push(`${failedSides.map((s) => `${s.side}失败（${s.message}）`).join("、")}`)
+    return { ok: true, already, granted: claimedSides.length > 0, points, message: parts.join("；") }
   }
 
   // ── Meoo 秒悟 ─────────────────────────────────────────────────────────────
 
-  private meooControlHeaders(apiKey: string) {
+  private meooControlHeaders(token: string) {
     return {
       accept: "application/json",
       "content-type": "application/json",
       "x-meoo-client": "cli",
       "x-meoo-cli-version": "0.5.6",
-      authorization: `Bearer ${apiKey}`,
+      authorization: `Bearer ${token}`,
     }
   }
 
-  private async meooControl(apiKey: string, method: string, path: string, body?: any) {
-    const r = await fetchJson(`https://meoo.com${path}`, {
+  private async meooControlFetch(token: string, method: string, path: string, body?: any) {
+    return fetchJson(`${MEOO_BASE}${path}`, {
       method,
-      headers: this.meooControlHeaders(apiKey),
+      headers: this.meooControlHeaders(token),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
+  }
+
+  private async meooControl(apiKey: string, method: string, path: string, body?: any) {
+    const r = await this.meooControlFetch(apiKey, method, path, body)
+    if (!r.ok || r.json?.success === false) {
+      throw new Error(`Meoo ${path} 失败（HTTP ${r.status}）：${r.json?.message ?? r.text?.slice(0, 140)}`)
+    }
+    return r.json?.data !== undefined ? r.json.data : r.json
+  }
+
+  private async meooTokenRequest(params: Record<string, string>) {
+    const res = await fetch(`${MEOO_BASE}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams(params).toString(),
+      signal: AbortSignal.timeout(25_000),
+    })
+    const text = await res.text()
+    let json: any = {}
+    try { json = text ? JSON.parse(text) : {} } catch { json = {} }
+    if (!res.ok) throw new Error(`Meoo 换票失败 HTTP ${res.status}：${json.error_description ?? json.error ?? text.slice(0, 140)}`)
+    return json
+  }
+
+  private async meooAccessToken(account: StoredAccount, force = false): Promise<string> {
+    const cred = account.credential
+    const expiresAt = Number(cred.accessExpiresAt) || 0
+    if (!force && typeof cred.accessToken === "string" && cred.accessToken && expiresAt - 60_000 > Date.now()) return cred.accessToken
+    const refreshToken = String(cred.refreshToken ?? "")
+    if (!refreshToken) throw new Error("Meoo 授权已过期且没有 refresh token，请重新在浏览器授权登录")
+    const token = await this.meooTokenRequest({ grant_type: "refresh_token", client_id: MEOO_CLIENT_ID, refresh_token: refreshToken })
+    if (typeof token.access_token !== "string" || !token.access_token) throw new Error("Meoo 续期响应里没有 access_token，请重新授权登录")
+    cred.accessToken = token.access_token
+    if (typeof token.refresh_token === "string" && token.refresh_token) cred.refreshToken = token.refresh_token
+    cred.accessExpiresAt = Date.now() + (Number(token.expires_in) || 3600) * 1000
+    if (typeof token.scope === "string") cred.scope = token.scope
+    if (typeof token.openid === "string") cred.openid = token.openid
+    if (this.providerState("meoo").includes(account)) await this.persist()
+    return cred.accessToken
+  }
+
+  private async meooOAuthControl(account: StoredAccount, method: string, path: string, body?: any) {
+    let token = await this.meooAccessToken(account)
+    let r = await this.meooControlFetch(token, method, path, body)
+    if (r.status === 401) {
+      token = await this.meooAccessToken(account, true)
+      r = await this.meooControlFetch(token, method, path, body)
+    }
     if (!r.ok || r.json?.success === false) {
       throw new Error(`Meoo ${path} 失败（HTTP ${r.status}）：${r.json?.message ?? r.text?.slice(0, 140)}`)
     }
@@ -710,10 +918,103 @@ export class ExtraChannelsService {
       .filter((m: any) => m.id)
   }
 
-  private async fetchMeooPoints(account: StoredAccount) {
-    const apiKey = String(account.credential.apiKey ?? "")
-    if (!apiKey) return null
-    const data = await this.meooControl(apiKey, "GET", "/open/v1/cli-compat/account/points")
+  private meooWebHeaders(cookie: string, extra: Record<string, string> = {}) {
+    return {
+      cookie,
+      referer: "https://meoo.com/",
+      origin: "https://meoo.com",
+      accept: "application/json, text/plain, */*",
+      "user-agent": MEOO_WEB_UA,
+      ...extra,
+    }
+  }
+
+  private async fetchMeooCookieUser(cookie: string) {
+    const r = await fetchJson("https://meoo.com/api/v1/user/me", { headers: this.meooWebHeaders(cookie), redirect: "manual" })
+    if (r.status >= 300 && r.status < 400) return { ok: false, userId: "", userName: "", error: "Meoo 网页 Cookie 已失效（被重定向到登录页），请重新从浏览器获取" }
+    const data = r.json?.data ?? {}
+    const userId = String(data?.user_id ?? data?.userId ?? "").trim()
+    const ok = r.ok && r.json?.success !== false && Boolean(userId)
+    return {
+      ok,
+      userId,
+      userName: String(data?.username ?? data?.nickname ?? "").trim(),
+      error: ok ? "" : String(r.json?.error?.message ?? r.json?.message ?? `HTTP ${r.status}`),
+    }
+  }
+
+  private async fetchMeooCookiePoints(cookie: string): Promise<{ available: number; nextExpiryAt: number | null }> {
+    const r = await fetchJson("https://meoo.com/api/mc/entitlement/get", { headers: this.meooWebHeaders(cookie), redirect: "manual" })
+    if (r.status >= 300 && r.status < 400) throw new Error("Meoo 网页 Cookie 已失效（被重定向到登录页）")
+    if (!r.ok || r.json?.success === false) throw new Error(`Meoo 积分读取失败（HTTP ${r.status}）：${r.json?.error?.message ?? r.json?.message ?? r.text.slice(0, 100)}`)
+    const info = r.json?.data?.userPointInfo ?? r.json?.data ?? null
+    if (!info) throw new Error("Meoo 积分响应缺少数据")
+    return this.parseMeooPoints(info)
+  }
+
+  private async probeMeooServiceAk(ak: string): Promise<{ ok: boolean; models: Array<{ id: string; name: string; vision?: boolean }>; error: string }> {
+    const r = await fetchJson("https://api.meoo.host/meoo-ai/compatible-mode/v1/models", {
+      headers: { authorization: `Bearer ${ak}`, accept: "application/json", "user-agent": MEOO_WEB_UA },
+    })
+    if (!r.ok) {
+      const code = String(r.json?.error?.code ?? r.json?.code ?? "")
+      const message = String(r.json?.error?.message ?? r.json?.message ?? r.text.slice(0, 120) ?? "")
+      return { ok: false, models: [], error: `${code ? `[${code}] ` : ""}${message || `HTTP ${r.status}`}` }
+    }
+    const rows = Array.isArray(r.json?.data) ? r.json.data : Array.isArray(r.json?.models) ? r.json.models : Array.isArray(r.json) ? r.json : []
+    const models = rows
+      .map((m: any) => (typeof m === "string" ? { id: m, name: m } : { id: String(m?.id ?? m?.name ?? ""), name: String(m?.name ?? m?.id ?? "") }))
+      .filter((m: any) => m.id)
+    return { ok: true, models, error: "" }
+  }
+
+  /** 用网页 Cookie 读取项目环境变量里的项目服务 AK，并用网关校验是否真正可用；不删除/不修改任何远端项目。 */
+  private async resolveMeooCookieGateway(account: StoredAccount, userId: string): Promise<string | null> {
+    const cookie = String(account.credential.cookie ?? "")
+    let lastError = ""
+    try {
+      const res = await fetchJson("https://meoo.com/api/v1/project/list?page=1&page_size=20", { headers: this.meooWebHeaders(cookie), redirect: "manual" })
+      if (!res.ok || res.json?.success === false) {
+        account.meta = { ...(account.meta ?? {}), gatewayError: `读取项目列表失败（HTTP ${res.status}）` }
+        return null
+      }
+      const rows: any[] = Array.isArray(res.json?.data?.list) ? res.json.data.list : Array.isArray(res.json?.data) ? res.json.data : Array.isArray(res.json?.list) ? res.json.list : []
+      const own = rows.filter((p) => p && p.url_id && (!userId || String(p.creator_user_id ?? userId) === userId))
+      own.sort((a, b) => {
+        const score = (p: any) => (p.custom_conf?.service_access?.enabled === true && p.custom_conf?.service_access?.ak_status === "active" ? 2 : 0) + (String(p.status ?? p.state ?? "active") !== "frozen" ? 1 : 0)
+        return score(b) - score(a)
+      })
+      for (const p of own.slice(0, 12)) {
+        const urlId = String(p.url_id)
+        for (const envName of ["development-environment", "production-environment"]) {
+          try {
+            const env = await fetchJson(`https://meoo.com/api/v1/projects/${encodeURIComponent(urlId)}/${envName}`, { headers: this.meooWebHeaders(cookie), redirect: "manual" })
+            const key = typeof env.json?.data?.environmentVariables?.MEOO_PROJECT_API_KEY === "string" ? env.json.data.environmentVariables.MEOO_PROJECT_API_KEY.trim() : ""
+            if (!key) continue
+            const probe = await this.probeMeooServiceAk(key)
+            if (probe.ok) {
+              account.credential.serviceAk = key
+              account.credential.projectUrlId = urlId
+              account.models = probe.models
+              account.meta = { ...(account.meta ?? {}), projectUrlId: urlId, projectName: p.name ?? "", gatewayError: undefined }
+              return key
+            }
+            const stateNote = String(p.status ?? p.state ?? "") === "frozen" ? "（项目已冻结）" : ""
+            lastError = `${p.name ?? urlId}${stateNote}：${probe.error}`
+            break // 同一项目开发/生产同一把 AK，失败就换下一个项目
+          } catch (error: any) {
+            lastError = String(error?.message ?? error)
+          }
+        }
+      }
+    } catch (error: any) {
+      lastError = String(error?.message ?? error)
+    }
+    account.meta = { ...(account.meta ?? {}), gatewayError: lastError || "未找到已开通 AI 服务的项目" }
+    return null
+  }
+
+  private parseMeooPoints(data: any) {
     const accountInfo = data?.account ?? {}
     const available = num(accountInfo.availableBalance) ?? 0
     let nextExpiryAt: number | null = null
@@ -727,11 +1028,155 @@ export class ExtraChannelsService {
     return { available, nextExpiryAt }
   }
 
+  private async fetchMeooPoints(account: StoredAccount): Promise<{ available: number; nextExpiryAt: number | null } | null> {
+    if (account.credential.cookie) return this.fetchMeooCookiePoints(String(account.credential.cookie))
+    const apiKey = String(account.credential.apiKey ?? "")
+    if (apiKey) {
+      const data = await this.meooControl(apiKey, "GET", "/open/v1/cli-compat/account/points")
+      return this.parseMeooPoints(data)
+    }
+    if (account.credential.accessToken || account.credential.refreshToken) {
+      const data = await this.meooOAuthControl(account, "GET", "/open/v1/cli-compat/account/points")
+      return this.parseMeooPoints(data)
+    }
+    return null
+  }
+
+  /** 用控制面鉴权（API Key 或 OAuth token）补齐身份、项目、项目服务 AK、积分与模型。 */
+  private async completeMeooControlAccount(account: StoredAccount, control: (method: string, path: string, body?: any) => Promise<any>): Promise<void> {
+    const identity = await control("GET", "/open/v1/cli-compat/account/identity").catch(() => ({}))
+    const name = String(identity?.name ?? "").trim()
+    if (name) {
+      if (!account.label || /^Meoo 秒悟 \d+$/.test(account.label)) account.label = name
+      account.meta = { ...(account.meta ?? {}), userName: name }
+    }
+    const uid = String(identity?.user_id ?? identity?.userId ?? "").trim()
+    if (uid) account.meta = { ...(account.meta ?? {}), uid }
+    const identitySeed = uid || String(account.credential.openid ?? "") || createHash("sha1").update(String(account.credential.refreshToken || account.credential.apiKey || account.credential.serviceAk || account.id)).digest("hex").slice(0, 24)
+    account.meta = { ...(account.meta ?? {}), identityKey: `meoo:${identitySeed}` }
+
+    const readAk = (payload: any) => {
+      const record = payload && typeof payload === "object" ? payload : {}
+      const instance = record.instance && typeof record.instance === "object" ? record.instance : {}
+      for (const candidate of [record.meooProjectApiKey, instance.meooProjectApiKey]) {
+        if (typeof candidate === "string" && candidate.trim()) return candidate.trim()
+      }
+      return ""
+    }
+    const tryProject = async (projectId: string): Promise<{ ak: string; error: string }> => {
+      let lastError = ""
+      try {
+        const ak = readAk(await control("GET", `/open/v1/cli-compat/projects/${encodeURIComponent(projectId)}/cloud/environment`))
+        if (ak) return { ak, error: "" }
+      } catch (error: any) {
+        lastError = String(error?.message ?? error)
+        if (/冻结|解冻|forbidden/i.test(lastError)) return { ak: "", error: lastError }
+      }
+      try {
+        await control("POST", `/open/v1/cli-compat/projects/${encodeURIComponent(projectId)}/cloud`, { description: "c2a extra-channel AI 服务" })
+      } catch (error: any) {
+        lastError = String(error?.message ?? error)
+      }
+      try {
+        const ak = readAk(await control("GET", `/open/v1/cli-compat/projects/${encodeURIComponent(projectId)}/cloud/environment`))
+        if (ak) return { ak, error: "" }
+        return { ak: "", error: lastError || "云环境未返回 meooProjectApiKey" }
+      } catch (error: any) {
+        return { ak: "", error: String(error?.message ?? error) || lastError }
+      }
+    }
+
+    const candidates: string[] = []
+    const pushCandidate = (id: string) => {
+      const value = String(id ?? "").trim()
+      if (value && !candidates.includes(value)) candidates.push(value)
+    }
+    pushCandidate(String(identity?.project_url_id ?? identity?.projectUrlId ?? "").trim())
+    try {
+      const data = await control("GET", "/open/v1/cli-compat/projects?page_size=50")
+      const list = Array.isArray(data) ? data : Array.isArray(data?.list) ? data.list : Array.isArray(data?.items) ? data.items : Array.isArray(data?.projects) ? data.projects : []
+      for (const row of list) {
+        if (row && typeof (row.url_id ?? row.urlId) === "string") pushCandidate(String(row.url_id ?? row.urlId))
+      }
+    } catch {}
+    if (candidates.length === 0) {
+      const created = await control("POST", "/open/v1/cli-compat/projects", { name: "AI 服务" }).catch(() => null)
+      pushCandidate(String(created?.url_id ?? created?.urlId ?? ""))
+    }
+    if (candidates.length === 0) throw new Error("Meoo 账号下没有可用项目，且自动创建失败")
+
+    let projectId = ""
+    let serviceAk = ""
+    let lastError = ""
+    for (const candidate of candidates) {
+      const result = await tryProject(candidate)
+      if (result.ak) {
+        projectId = candidate
+        serviceAk = result.ak
+        break
+      }
+      lastError = result.error
+    }
+    // 已有项目的应用被冻结/不可用时，自动新建一个项目再尝试，避免卡死在旧项目。
+    if (!serviceAk) {
+      const created = await control("POST", "/open/v1/cli-compat/projects", { name: "AI 服务" }).catch((error: any) => {
+        lastError = String(error?.message ?? error) || lastError
+        return null
+      })
+      const createdId = String(created?.url_id ?? created?.urlId ?? "").trim()
+      if (createdId && !candidates.includes(createdId)) {
+        const result = await tryProject(createdId)
+        if (result.ak) {
+          projectId = createdId
+          serviceAk = result.ak
+        } else {
+          lastError = result.error || lastError
+        }
+      }
+    }
+    if (!serviceAk) throw new Error(`Meoo 项目未开通可用的 AI 服务（${lastError || "未返回 meooProjectApiKey"}）；请在 meoo.com 解冻应用或发送「帮我开启云服务」后重试`)
+    account.credential.serviceAk = serviceAk
+    account.credential.projectUrlId = projectId
+    account.meta = { ...(account.meta ?? {}), projectUrlId: projectId }
+    const points = await this.fetchMeooPoints(account).catch(() => null)
+    account.status = { ok: true, checkedAt: Date.now(), credits: points?.available ?? null, creditsUnit: "积分", nextExpiryAt: points?.nextExpiryAt ?? null }
+    const models = await this.fetchMeooModels(account)
+    if (models.length > 0) account.models = models
+  }
+
+  private async buildMeooCookieAccount(raw: string, label: string): Promise<StoredAccount> {
+    const cookie = canonicalCookie(raw)
+    const user = await this.fetchMeooCookieUser(cookie)
+    if (!user.ok) throw new Error(user.error || "Meoo 网页 Cookie 无效或已过期，请重新从浏览器获取")
+    const account: StoredAccount = {
+      id: randomUUID().slice(0, 8),
+      label: label || user.userName || `Meoo 秒悟 ${this.providerState("meoo").length + 1}`,
+      credential: { cookie },
+      enabled: true,
+      addedAt: Date.now(),
+      meta: { identityKey: `meoo:${user.userId}`, uid: user.userId, userName: user.userName },
+    }
+    const points = await this.fetchMeooCookiePoints(cookie).catch(() => null)
+    const gatewayAk = await this.resolveMeooCookieGateway(account, user.userId)
+    const gatewayError = gatewayAk ? undefined : `网页签到/积分可用；模型网关不可用：${String(account.meta?.gatewayError || "未找到已开通 AI 服务的项目")}`
+    account.status = {
+      ok: true,
+      checkedAt: Date.now(),
+      userName: user.userName,
+      credits: points?.available ?? null,
+      creditsUnit: "积分",
+      nextExpiryAt: points?.nextExpiryAt ?? null,
+      ...(gatewayError ? { error: gatewayError } : {}),
+    }
+    return account
+  }
+
   private async buildMeooAccount(raw: string, label: string): Promise<StoredAccount> {
     const key = raw.trim()
     const isService = key.startsWith("meoo_project_service_v1.")
     const isControl = key.startsWith("meoo_ak_")
-    if (!isService && !isControl) throw new Error("请填写 meoo_ak_… 控制面 API Key（或 meoo_project_service_v1.… 项目服务 AK）")
+    if (!isService && !isControl && key.includes("=")) return this.buildMeooCookieAccount(key, label)
+    if (!isService && !isControl) throw new Error("请粘贴 Meoo 网页 Cookie（含 login_oneday_ticket / oneday_sid）用于签到与积分，或点击「浏览器授权登录」，或填写 meoo_ak_… API Key")
     const account: StoredAccount = {
       id: randomUUID().slice(0, 8),
       label: label || `Meoo 秒悟 ${this.providerState("meoo").length + 1}`,
@@ -741,49 +1186,7 @@ export class ExtraChannelsService {
       meta: { identityKey: `meoo:${key.slice(0, 16)}` },
     }
     if (isControl) {
-      const identity = await this.meooControl(key, "GET", "/open/v1/cli-compat/account/identity").catch(() => ({}))
-      const name = String(identity?.name ?? "").trim()
-      if (name) {
-        account.label = label || name
-        account.meta.userName = name
-      }
-      let projectId = String(identity?.project_url_id ?? identity?.projectUrlId ?? "").trim()
-      if (!projectId) {
-        const data = await this.meooControl(key, "GET", "/open/v1/cli-compat/projects?page_size=50")
-        const list = Array.isArray(data) ? data : Array.isArray(data?.list) ? data.list : Array.isArray(data?.items) ? data.items : Array.isArray(data?.projects) ? data.projects : []
-        const first = list.find((x: any) => x && typeof (x.url_id ?? x.urlId) === "string")
-        projectId = String(first?.url_id ?? first?.urlId ?? "").trim()
-        if (!projectId) {
-          const created = await this.meooControl(key, "POST", "/open/v1/cli-compat/projects", { name: "AI 服务" })
-          projectId = String(created?.url_id ?? created?.urlId ?? "").trim()
-        }
-      }
-      if (!projectId) throw new Error("Meoo 账号下没有可用项目，且自动创建失败")
-      const readAk = (payload: any) => {
-        const instance = payload?.instance ?? {}
-        for (const candidate of [payload?.meooProjectApiKey, instance?.meooProjectApiKey]) {
-          if (typeof candidate === "string" && candidate.trim()) return candidate.trim()
-        }
-        return ""
-      }
-      let serviceAk = ""
-      try {
-        serviceAk = readAk(await this.meooControl(key, "GET", `/open/v1/cli-compat/projects/${encodeURIComponent(projectId)}/cloud/environment`))
-      } catch {
-        serviceAk = ""
-      }
-      if (!serviceAk) {
-        await this.meooControl(key, "POST", `/open/v1/cli-compat/projects/${encodeURIComponent(projectId)}/cloud`, { description: "c2a extra-channel AI 服务" }).catch(() => null)
-        serviceAk = readAk(await this.meooControl(key, "GET", `/open/v1/cli-compat/projects/${encodeURIComponent(projectId)}/cloud/environment`))
-      }
-      if (!serviceAk) throw new Error(`项目 ${projectId} 尚未开通 Meoo AI 服务，请先在 meoo.com 该项目中发送「帮我开启云服务」`)
-      account.credential.serviceAk = serviceAk
-      account.credential.projectUrlId = projectId
-      account.meta.projectUrlId = projectId
-      const points = await this.fetchMeooPoints(account).catch(() => null)
-      account.status = { ok: true, checkedAt: Date.now(), credits: points?.available ?? null, creditsUnit: "积分", nextExpiryAt: points?.nextExpiryAt ?? null }
-      const models = await this.fetchMeooModels(account)
-      if (models.length > 0) account.models = models
+      await this.completeMeooControlAccount(account, (method, path, body) => this.meooControl(key, method, path, body))
     } else {
       const r = await fetchJson("https://api.meoo.host/meoo-ai/compatible-mode/v1/models", { headers: { authorization: `Bearer ${key}`, accept: "application/json" } })
       if (!r.ok) throw new Error(`项目服务 AK 校验失败（HTTP ${r.status}）`)
@@ -792,6 +1195,110 @@ export class ExtraChannelsService {
       account.status = { ok: true, checkedAt: Date.now(), credits: null, creditsUnit: "积分", nextExpiryAt: null }
     }
     return account
+  }
+
+  // ── Meoo OAuth PKCE 浏览器授权 ────────────────────────────────────────────
+
+  startMeooLogin(label = "", origin = "") {
+    const base = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)
+      ? origin.replace(/\/+$/, "")
+      : `http://127.0.0.1:${process.env.DEVECO_PUBLIC_CALLBACK_PORT || "18720"}`
+    const verifier = randomBytes(32).toString("base64url")
+    const challenge = createHash("sha256").update(verifier).digest("base64url")
+    const state = randomBytes(32).toString("base64url")
+    const redirectUri = `${base}${MEOO_CALLBACK_PATH}`
+    const authorize = new URL("/oauth/authorize", MEOO_BASE)
+    authorize.searchParams.set("client_id", MEOO_CLIENT_ID)
+    authorize.searchParams.set("redirect_uri", redirectUri)
+    authorize.searchParams.set("response_type", "code")
+    authorize.searchParams.set("scope", MEOO_OAUTH_SCOPE)
+    authorize.searchParams.set("state", state)
+    authorize.searchParams.set("code_challenge", challenge)
+    authorize.searchParams.set("code_challenge_method", "S256")
+    const expiresAt = Date.now() + 10 * 60_000
+    this.meooPending = { state, verifier, redirectUri, label: String(label ?? "").trim(), status: "waiting", createdAt: Date.now(), expiresAt }
+    return { status: "waiting", url: authorize.toString(), state, redirectUri, expiresAt }
+  }
+
+  meooLoginState() {
+    const pending = this.meooPending
+    if (!pending) return { status: "idle" as const }
+    if (pending.status === "waiting" && Date.now() > pending.expiresAt) return { status: "error" as const, error: "浏览器授权等待超时（10 分钟），请重试" }
+    return { status: pending.status, accountId: pending.accountId, error: pending.error, expiresAt: pending.expiresAt }
+  }
+
+  cancelMeooLogin() {
+    if (this.meooPending) this.meooPending.status = "cancelled"
+    return { status: "cancelled" as const }
+  }
+
+  private meooHtml(status: number, title: string, ok: boolean) {
+    const safe = title.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string))
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safe}</title></head><body style="font-family:system-ui,-apple-system,'Segoe UI',sans-serif;padding:48px 20px;text-align:center;color:#0f172a"><div style="max-width:520px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;padding:28px;box-shadow:0 8px 24px rgba(15,23,42,.06)"><h2 style="margin:0 0 10px;color:${ok ? "#15803d" : "#dc2626"};font-size:20px">${safe}</h2><p style="margin:0;color:#64748b;font-size:14px">${ok ? "可以关闭此页面，返回渠道管理面板查看账号与积分。" : "请关闭此页面，回到渠道管理面板重新发起授权。"}</p></div></body></html>`
+    return { status, html }
+  }
+
+  private async buildMeooOAuthAccount(token: any, label: string): Promise<StoredAccount> {
+    if (typeof token?.access_token !== "string" || !token.access_token) throw new Error("OAuth 响应里没有 access_token")
+    const account: StoredAccount = {
+      id: randomUUID().slice(0, 8),
+      label: label || `Meoo 秒悟 ${this.providerState("meoo").length + 1}`,
+      credential: {
+        accessToken: token.access_token,
+        refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : "",
+        accessExpiresAt: Date.now() + (Number(token.expires_in) || 3600) * 1000,
+        scope: token.scope ?? null,
+        openid: token.openid ?? null,
+      },
+      enabled: true,
+      addedAt: Date.now(),
+      meta: {},
+    }
+    await this.completeMeooControlAccount(account, (method, path, body) => this.meooOAuthControl(account, method, path, body))
+    return account
+  }
+
+  async handleMeooCallback(search: URLSearchParams): Promise<{ status: number; html: string }> {
+    const pending = this.meooPending
+    if (!pending) return this.meooHtml(400, "没有进行中的 Meoo 授权，请在渠道管理面板重新发起", false)
+    if (pending.status === "success") return this.meooHtml(200, "Meoo 已授权成功，账号已绑定", true)
+    if (Date.now() > pending.expiresAt) {
+      pending.status = "error"
+      pending.error = "授权已超时，请重试"
+      return this.meooHtml(400, "Meoo 授权已超时，请重试", false)
+    }
+    const error = search.get("error")
+    if (error) {
+      pending.status = "error"
+      pending.error = `${error}${search.get("error_description") ? `: ${search.get("error_description")}` : ""}`
+      return this.meooHtml(400, `Meoo 授权被拒绝：${pending.error}`, false)
+    }
+    if (search.get("state") !== pending.state) return this.meooHtml(400, "state 校验失败：这个回调不属于本次登录，请重新发起授权", false)
+    const code = search.get("code")
+    if (!code) return this.meooHtml(400, "回调里缺少授权码，请重新发起授权", false)
+    if (pending.status === "waiting") {
+      pending.status = "error"
+      try {
+        const token = await this.meooTokenRequest({
+          grant_type: "authorization_code",
+          client_id: MEOO_CLIENT_ID,
+          code,
+          redirect_uri: pending.redirectUri,
+          code_verifier: pending.verifier,
+        })
+        const account = await this.buildMeooOAuthAccount(token, pending.label)
+        const saved = await this.saveResolvedAccount("meoo", account, pending.label)
+        pending.status = "success"
+        pending.accountId = saved.id
+        pending.error = undefined
+        return this.meooHtml(200, "Meoo 授权成功，账号已绑定", true)
+      } catch (error: any) {
+        pending.status = "error"
+        pending.error = String(error?.message ?? error)
+        return this.meooHtml(400, `Meoo 授权失败：${pending.error}`, false)
+      }
+    }
+    return this.meooHtml(pending.status === "cancelled" ? 400 : 500, pending.error ?? "Meoo 授权未完成", false)
   }
 
   // ── FreeCode 直连（设备流 + DPoP） ────────────────────────────────────────
@@ -1013,10 +1520,27 @@ export class ExtraChannelsService {
 
   // ── 一键领取 / 自动签到 ───────────────────────────────────────────────────
 
+  /** Meoo 每日登录积分（网页 Cookie 通道）：GET /api/mc/entitlement/init，幂等。 */
+  async claimMeoo(account: StoredAccount) {
+    const cookie = String(account.credential.cookie ?? "")
+    if (!cookie) return { ok: true, already: true, points: 0, message: "该账号未保存网页 Cookie，无法领取网页每日积分" }
+    const r = await fetchJson("https://meoo.com/api/mc/entitlement/init", { headers: this.meooWebHeaders(cookie), redirect: "manual" })
+    if (r.status >= 300 && r.status < 400) return { ok: false, already: false, points: 0, message: "Meoo 网页 Cookie 已失效（被重定向到登录页），请重新从浏览器获取", error: `HTTP ${r.status}` }
+    if (r.status === 401 || r.status === 403) return { ok: false, already: false, points: 0, message: "Meoo 网页 Cookie 已失效，请重新从浏览器获取", error: `HTTP ${r.status}` }
+    if (!r.ok || r.json?.success === false) return { ok: false, already: false, points: 0, message: `Meoo 签到失败（HTTP ${r.status}）：${r.json?.error?.message ?? r.json?.message ?? r.text.slice(0, 100)}`, error: "business error" }
+    const data = r.json?.data ?? {}
+    const amount = Number(data.dailyLoginGrantAmount) || 0
+    const balance = num(data.dailyLoginBalanceAfter)
+    if (balance !== null) account.status = { ...(account.status ?? {}), credits: balance, creditsUnit: "积分" }
+    if (data.dailyLoginGranted === true) return { ok: true, already: false, granted: true, points: amount, message: amount > 0 ? `签到成功，+${amount} 积分` : "签到成功" }
+    if (data.dailyLoginSkipReason === "ALREADY_GRANTED_TODAY") return { ok: true, already: true, points: 0, message: "今日已领取" }
+    return { ok: true, already: true, points: 0, message: `今日暂无可领取积分${data.dailyLoginSkipReason ? `（${data.dailyLoginSkipReason}）` : ""}` }
+  }
+
   async claimAccount(id: ExtraProviderId, account: StoredAccount) {
     if (id === "lingxi") return this.claimLingxi(account)
     if (id === "dumate") return this.claimDumate(account)
-    if (id === "meoo") return { ok: true, already: true, points: 0, message: "该渠道暂无每日签到接口" }
+    if (id === "meoo") return this.claimMeoo(account)
     return { ok: true, already: true, points: 0, message: "FreeCode 暂无每日签到接口" }
   }
 
@@ -1121,7 +1645,7 @@ export class ExtraChannelsService {
     for (const provider of ["lingxi", "dumate", "meoo", "freecode"] as ExtraProviderId[]) {
       const accounts = this.providerState(provider).filter((a) => a.enabled !== false)
       if (accounts.length === 0) continue
-      if (provider === "meoo" || provider === "freecode") continue
+      if (provider === "freecode") continue
       if (this.state.checkin.providerSlots[provider] === slot.key) continue
       const last = this.lastAttemptAt.get(`${provider}:${slot.key}`) ?? 0
       if (Date.now() - last < 30 * 60_000) continue

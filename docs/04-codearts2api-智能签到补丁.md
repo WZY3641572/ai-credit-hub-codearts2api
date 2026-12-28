@@ -213,8 +213,10 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 
 补丁位于 [`codearts2api/patches/2026-12-28-extra-channels/`](../codearts2api/patches/2026-12-28-extra-channels/README.md)。
 
-- **渠道**：FreeCode（设备流 + DPoP 直连）、WPS 灵犀（Cookie，14 个模型）、Meoo 秒悟、百度搭子（Cookie）。模型调用走 `lingxi/<id>`、`freecode/<id>` 等 `provider/model` 形式；面板在「渠道管理」rail 末尾，与管理 API `/admin/extra/api/*` 同源。
+- **渠道**：FreeCode（设备流 + DPoP 直连）、WPS 灵犀（Cookie，14 个模型）、Meoo 秒悟（网页 Cookie / 浏览器 OAuth PKCE / API Key）、百度搭子（网页 Cookie 或桌面版解密 Cookie）。模型调用走 `lingxi/<id>`、`freecode/<id>` 等 `provider/model` 形式；面板在「渠道管理」rail 末尾，与管理 API `/admin/extra/api/*` 同源。
 - **账号存储**：独立 `/data/extra-channels.json`（0600），不触碰上游账号池与 `.credentials.yaml`；接口只回脱敏摘要。
-- **自动签到**：服务内定时器对齐 `/data/jet-hub/auto-checkin.json` 的 `times` + `jitterMinutes`（`日期#时段` 哈希随机偏移），当日成功/已领即记 `providerSlots`，下午与晚上只补失败；结果追加 `/data/jet-hub/checkin-log.jsonl`。WPS 每日登录奖励 100 智点已实测到账（`100 → 199`，含一次对话扣 1 点）。
+- **百度搭子（PC 端 + 网页端双端签到）**：网页 Cookie（`BDUSS`）走 `www.dumate.cn`（+200）；桌面版解密 Cookie 额外含 `bce-sessionid` / `bce-long-term-sessionid`，可再走 `console.bce.baidu.com/api/dumate/points/loginBonus`（+300）。PC 端要求真实设备标识与客户端版本，运行 `node scripts/import-dumate-desktop.mjs --url http://127.0.0.1:18720 --label "百度搭子桌面版"` 可从本机 DuMate 客户端（`%APPDATA%/qianfan-desktop-app` 的 `auth.json` + `.cookie-key`、`device_id.json`、`app.json`）一键导入并保存 `deviceId` / `clientVersion`（脚本不打印敏感值）。
+- **Meoo 秒悟**：推荐在面板粘贴 `meoo.com` 网页 Cookie（含 `login_oneday_ticket` / `oneday_sid`），每日签到 `GET /api/mc/entitlement/init`，积分 `GET /api/mc/entitlement/get`，并只读解析项目中的 `MEOO_PROJECT_API_KEY` 兜底模型网关；也支持「浏览器授权登录」OAuth PKCE（公开回调 `GET /oauth/callback`）与 `meoo_ak_…` / `meoo_project_service_v1.…`。若账号项目冻结（Free 套餐到期）或云服务实例配额已满，模型网关会返回 403，但网页签到/积分仍可用，面板会显示原因；不会自动删除用户项目。
+- **自动签到**：服务内定时器对齐 `/data/jet-hub/auto-checkin.json` 的 `times` + `jitterMinutes`（`日期#时段` 哈希随机偏移），当日成功/已领即记 `providerSlots`，下午与晚上只补失败；结果追加 `/data/jet-hub/checkin-log.jsonl`。WPS 每日登录奖励 100 智点已实测到账（`100 → 199`，含一次对话扣 1 点）；百度搭子双端签到接口已实测幂等返回“PC端、网页端今日已领”；Meoo 网页签到已实测返回“今日已领取”（每日登录积分接口）。
 - **DevEco 登录修复**：`startLogin()` 优先用 `DEVECO_PUBLIC_CALLBACK_PORT=18720` 生成授权页，`GET/POST /callback` 由主服务承接；`code` 不匹配时保持 `waiting` 返回等待页。旧本机回调端口逻辑保留为回退。
-- **实测边界**：WPS 灵犀完成了真实账号验证 + `/v1/chat/completions` 对话 + 一键领取 100 智点；FreeCode 设备码启动/轮询/取消已通，但尚无登录态；Meoo 与百度搭子需要用户先在浏览器完成登录或粘贴 Key/Cookie，未登录时账号数为 0，不会伪造。
+- **实测边界**：WPS 灵犀完成了真实账号验证 + `/v1/chat/completions` 对话 + 一键领取 100 智点；FreeCode 设备码启动/轮询/取消已通，但尚无登录态；百度搭子已实测双端签到幂等与桌面版设备标识导入；Meoo 网页 Cookie 已实测签到/积分（500 积分）可用，模型网关因账号侧项目冻结/云实例配额受限，需用户在 Meoo 控制台续费解冻或释放旧项目后才能调用模型；未登录时不会伪造账号。

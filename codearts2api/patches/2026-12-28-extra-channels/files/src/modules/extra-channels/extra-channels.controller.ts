@@ -62,7 +62,12 @@ export function createExtraChannelsController({ service }: { service: ExtraChann
     if (!id) return sendJson(response, 404, { error: "未知渠道" })
     if (id === "freecode") return sendJson(response, 400, { error: "FreeCode 请点击「设备码登录」" })
     try {
-      sendJson(response, 200, await service.addAccount(id, { credential: request.body?.credential, label: request.body?.label }))
+      sendJson(response, 200, await service.addAccount(id, {
+        credential: request.body?.credential,
+        label: request.body?.label,
+        deviceId: request.body?.deviceId,
+        clientVersion: request.body?.clientVersion,
+      }))
     } catch (error) {
       fail(response, error)
     }
@@ -148,6 +153,32 @@ export function createExtraChannelsController({ service }: { service: ExtraChann
   router.post("/freecode/login/cancel", async (_request, response) => {
     try {
       sendJson(response, 200, service.cancelFreeCodeLogin())
+    } catch (error) {
+      fail(response, error)
+    }
+  })
+
+  router.post("/meoo/login/start", async (request, response) => {
+    try {
+      const host = String(request.headers.host ?? "")
+      const origin = /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host) ? `http://${host}` : ""
+      sendJson(response, 200, service.startMeooLogin(String(request.body?.label ?? ""), origin))
+    } catch (error) {
+      fail(response, error, 502)
+    }
+  })
+
+  router.get("/meoo/login/poll", (_request, response) => {
+    try {
+      sendJson(response, 200, service.meooLoginState())
+    } catch (error) {
+      fail(response, error, 502)
+    }
+  })
+
+  router.post("/meoo/login/cancel", (_request, response) => {
+    try {
+      sendJson(response, 200, service.cancelMeooLogin())
     } catch (error) {
       fail(response, error)
     }

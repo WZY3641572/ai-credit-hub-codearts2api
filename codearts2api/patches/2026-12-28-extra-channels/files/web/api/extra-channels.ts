@@ -48,6 +48,15 @@ export interface ExtraFreeCodeLoginState {
   error?: string
 }
 
+export interface ExtraMeooLoginState {
+  status: "idle" | "waiting" | "success" | "error" | "cancelled"
+  url?: string
+  redirectUri?: string
+  expiresAt?: number
+  accountId?: string
+  error?: string
+}
+
 const BASE = "/admin/extra/api"
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -106,3 +115,8 @@ export const startFreeCodeLogin = (label = "") =>
   request<ExtraFreeCodeLoginState>("/freecode/login/start", { method: "POST", body: JSON.stringify({ label }) })
 export const pollFreeCodeLogin = () => request<ExtraFreeCodeLoginState>("/freecode/login/poll")
 export const cancelFreeCodeLogin = () => request<ExtraFreeCodeLoginState>("/freecode/login/cancel", { method: "POST", body: "{}" })
+
+export const startMeooLogin = (label = "") =>
+  request<ExtraMeooLoginState>("/meoo/login/start", { method: "POST", body: JSON.stringify({ label }) })
+export const pollMeooLogin = () => request<ExtraMeooLoginState>("/meoo/login/poll")
+export const cancelMeooLogin = () => request<ExtraMeooLoginState>("/meoo/login/cancel", { method: "POST", body: "{}" })
