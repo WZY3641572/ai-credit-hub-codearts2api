@@ -36,6 +36,23 @@ const MEOO_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 const DUMATE_DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) qianfan-desktop-app/1.0.105 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
 const DUMATE_FALLBACK_VERSION = "1.0.105"
 
+interface ExtraBrowserPendingLogin {
+  id: string
+  provider: "lingxi" | "dumate" | "meoo"
+  label: string
+  status: "waiting" | "success" | "error" | "cancelled"
+  url: string
+  port?: number
+  startedAt: number
+  expiresAt: number
+  accountId?: string
+  error?: string
+  hint?: string
+  lastCheckAt?: number
+  closedTicks?: number
+  timer?: any
+}
+
 interface MeooPendingLogin {
   state: string
   verifier: string
@@ -141,16 +158,23 @@ export class ExtraChannelsService {
   private freecodePending: { deviceCode: string; jwk: any; expiresAt: number; interval: number; userCode: string; verificationUriComplete: string; label: string } | null = null
   private freecodePollTimer: any = null
   private meooPending: MeooPendingLogin | null = null
+  private browserLogin: ExtraBrowserPendingLogin | null = null
+  private remoteBrowser: any
   private checkinTimer: any = null
   private lastAttemptAt = new Map<string, number>()
   private rotation: Record<string, number> = {}
   private logger: any
   private home: string
 
-  constructor(options: { home: string; logger?: any }) {
+  constructor(options: { home: string; logger?: any; remoteBrowser?: any }) {
     this.home = options.home
     this.logger = options.logger ?? {}
+    this.remoteBrowser = options.remoteBrowser
     this.stateFile = join(options.home, "extra-channels.json")
+  }
+
+  setRemoteBrowser(remoteBrowser: any) {
+    this.remoteBrowser = remoteBrowser
   }
 
   private async ensureLoaded(): Promise<void> {
@@ -1195,6 +1219,245 @@ export class ExtraChannelsService {
       account.status = { ok: true, checkedAt: Date.now(), credits: null, creditsUnit: "积分", nextExpiryAt: null }
     }
     return account
+  }
+
+  // ── 第三方渠道：联机浏览器扫码 / 网页登录（扫码或登录完成后自动取 Cookie 落库） ──
+
+  private buildLingxiCookieFromBrowser(cookies: any[]): string | null {
+    const wanted = ["wps_sid", "kso_sid", "uid"]
+    const picked: Record<string, string> = {}
+    for (const name of wanted) {
+      const matches = (cookies || []).filter(
+        (c) => c?.name === name && c?.value && /(^|\.)(wps\.cn|kdocs\.cn)$/i.test(String(c.domain || "").replace(/^\./, "")),
+      )
+      if (matches.length === 0) return null
+      // 优先 .wps.cn 域（lingxi.wps.cn API 直接可用），其次 kdocs.cn
+      matches.sort((a, b) => {
+        const score = (c: any) => {
+          const d = String(c.domain || "")
+          if (d === ".wps.cn" || d === "wps.cn") return 3
+          if (/wps\.cn$/i.test(d)) return 2
+          return 1
+        }
+        return score(b) - score(a)
+      })
+      picked[name] = String(matches[0].value)
+    }
+    if (!picked.wps_sid || !picked.kso_sid || !picked.uid) return null
+    return `kso_sid=${picked.kso_sid}; wps_sid=${picked.wps_sid}; uid=${picked.uid}`
+  }
+
+  private buildDumateCookieFromBrowser(cookies: any[]): string | null {
+    const allow = new Set([
+      "BDUSS",
+      "BDUSS_BFESS",
+      "PTOKEN",
+      "STOKEN",
+      "SAID",
+      "BAIDUID",
+      "BAIDUID_BFESS",
+      "BIDUPSID",
+      "H_PS_PSSID",
+      "ZFY",
+      "bce-user-info",
+      "bce-sessionid",
+      "bce-long-term-sessionid",
+    ])
+    const picked = new Map<string, string>()
+    for (const cookie of cookies || []) {
+      const name = String(cookie?.name || "")
+      const value = String(cookie?.value || "")
+      const domain = String(cookie?.domain || "").replace(/^\./, "")
+      if (!name || !value || !allow.has(name)) continue
+      if (!/(^|\.)(baidu\.com|dumate\.cn)$/i.test(domain)) continue
+      if (!picked.has(name) || domain === "baidu.com" || domain === "dumate.cn") picked.set(name, value)
+    }
+    if (!picked.has("BDUSS") && !picked.has("bce-sessionid") && !picked.has("bce-long-term-sessionid")) return null
+    return Array.from(picked.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ")
+  }
+
+  private stopBrowserLoginTimer(pending: ExtraBrowserPendingLogin) {
+    if (pending.timer) {
+      clearInterval(pending.timer)
+      pending.timer = null
+    }
+  }
+
+  private finishBrowserLogin(
+    pending: ExtraBrowserPendingLogin,
+    status: "success" | "error" | "cancelled",
+    extra: { error?: string; accountId?: string } = {},
+  ) {
+    pending.status = status
+    if (extra.error !== undefined) pending.error = extra.error
+    if (extra.accountId !== undefined) pending.accountId = extra.accountId
+    this.stopBrowserLoginTimer(pending)
+    if (pending.port && this.remoteBrowser?.closeByPort) {
+      try {
+        this.remoteBrowser.closeByPort(pending.port)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  async startExtraBrowserLogin(id: ExtraProviderId, label = "") {
+    if (id !== "lingxi" && id !== "dumate" && id !== "meoo") throw new Error("该渠道不支持浏览器登录")
+    await this.ensureLoaded()
+    if (!this.remoteBrowser?.open) throw new Error("联机浏览器服务尚未就绪，请稍后重试")
+    if (this.browserLogin && this.browserLogin.status === "waiting") {
+      this.finishBrowserLogin(this.browserLogin, "cancelled")
+    }
+    const pending: ExtraBrowserPendingLogin = {
+      id: `${id}-${Date.now()}`,
+      provider: id,
+      label: String(label ?? "").trim(),
+      status: "waiting",
+      url: "",
+      startedAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60_000,
+    }
+    if (id === "lingxi") pending.url = "https://lingxi.wps.cn/"
+    else if (id === "dumate") pending.url = "https://www.dumate.cn/app"
+    else {
+      // Meoo：OAuth 回调改走容器内部端口，联机浏览器在本机即可完成回调，无需用户粘贴。
+      const internalPort = String(process.env.PORT || "8080")
+      const meoo = this.startMeooLogin(pending.label, `http://127.0.0.1:${internalPort}`)
+      pending.url = meoo.url
+      pending.expiresAt = meoo.expiresAt
+    }
+    this.browserLogin = pending
+    const displayName = id === "lingxi" ? "WPS 灵犀" : id === "dumate" ? "百度搭子" : "Meoo 秒悟"
+    const opened = await this.remoteBrowser.open(pending.url, {
+      provider: `extra:${id}`,
+      accountId: `extra-login-${pending.id}`,
+      label: pending.label || displayName,
+    })
+    if (!opened?.ok || !opened.port) {
+      pending.status = "error"
+      pending.error = String(opened?.error || "打开联机浏览器失败")
+      return this.extraBrowserLoginState(id)
+    }
+    pending.port = opened.port
+    pending.timer = setInterval(() => {
+      void this.pollExtraBrowserLogin(pending.id).catch((error: any) => {
+        this.logger?.warn?.(`[extra-channels] 浏览器登录轮询异常（${id}）：${String(error?.message ?? error)}`)
+      })
+    }, 1500)
+    pending.timer.unref?.()
+    this.logger?.info?.(`[extra-channels] 已启动联机浏览器登录 provider=${id} port=${opened.port}`)
+    return this.extraBrowserLoginState(id)
+  }
+
+  private async pollExtraBrowserLogin(id: string) {
+    const pending = this.browserLogin
+    if (!pending || pending.id !== id || pending.status !== "waiting") return
+    if (Date.now() > pending.expiresAt) {
+      this.finishBrowserLogin(pending, "error", { error: "登录等待超时（5 分钟），请重新点击浏览器登录" })
+      return
+    }
+    if (pending.provider === "meoo") {
+      const state = this.meooLoginState()
+      if (state.status === "success") {
+        this.finishBrowserLogin(pending, "success", { accountId: (state as any).accountId })
+      } else if (state.status === "error") {
+        this.finishBrowserLogin(pending, "error", { error: (state as any).error || "Meoo 授权失败" })
+      } else if (state.status === "cancelled") {
+        this.finishBrowserLogin(pending, "cancelled")
+      }
+      return
+    }
+    if (!pending.port) return
+    if ((pending.lastCheckAt || 0) + 2500 > Date.now()) return
+    let cookies: any[]
+    try {
+      const session = this.remoteBrowser?.getSession?.(pending.port)
+      if (!session) {
+        pending.closedTicks = (pending.closedTicks || 0) + 1
+        if (pending.closedTicks >= 2) this.finishBrowserLogin(pending, "error", { error: "登录窗口已关闭，请重新点击浏览器登录" })
+        return
+      }
+      cookies = await this.remoteBrowser.getCookies(pending.port)
+    } catch (error: any) {
+      pending.closedTicks = (pending.closedTicks || 0) + 1
+      pending.hint = String(error?.message ?? error)
+      if (pending.closedTicks >= 3) this.finishBrowserLogin(pending, "error", { error: "登录窗口已关闭，请重新点击浏览器登录" })
+      return
+    }
+    pending.closedTicks = 0
+    pending.lastCheckAt = Date.now()
+
+    if (pending.provider === "lingxi") {
+      const cookie = this.buildLingxiCookieFromBrowser(cookies)
+      if (!cookie) {
+        pending.hint = "请在登录窗口完成 WPS 账号登录（扫码或手机号），登录成功后会自动绑定"
+        return
+      }
+      try {
+        const account = await this.buildLingxiAccount(cookie, pending.label)
+        if (account.status?.ok === false) {
+          pending.hint = account.status?.error || "登录态校验失败，请确认登录已完成"
+          return
+        }
+        const saved = await this.saveResolvedAccount("lingxi", account, pending.label)
+        this.logger?.info?.(`[extra-channels] WPS 灵犀浏览器登录成功 account=${saved.id} credits=${account.status?.credits ?? "?"}`)
+        this.finishBrowserLogin(pending, "success", { accountId: saved.id })
+      } catch (error: any) {
+        pending.hint = String(error?.message ?? error)
+      }
+      return
+    }
+
+    if (pending.provider === "dumate") {
+      const cookie = this.buildDumateCookieFromBrowser(cookies)
+      if (!cookie) {
+        pending.hint = "请在登录窗口完成百度账号登录（扫码或手机号），登录成功后会自动绑定"
+        return
+      }
+      try {
+        const account = await this.buildDumateAccount(cookie, pending.label)
+        const saved = await this.saveResolvedAccount("dumate", account, pending.label)
+        this.logger?.info?.(`[extra-channels] 百度搭子浏览器登录成功 account=${saved.id} credits=${account.status?.credits ?? "?"}`)
+        this.finishBrowserLogin(pending, "success", { accountId: saved.id })
+      } catch (error: any) {
+        pending.hint = String(error?.message ?? error)
+      }
+    }
+  }
+
+  extraBrowserLoginState(id: ExtraProviderId) {
+    const pending = this.browserLogin
+    if (!pending || pending.provider !== id) return { status: "idle" as const }
+    if (pending.status === "waiting" && Date.now() > pending.expiresAt) {
+      this.finishBrowserLogin(pending, "error", { error: "登录等待超时（5 分钟），请重新点击浏览器登录" })
+    }
+    if ((pending.status === "success" || pending.status === "error" || pending.status === "cancelled") && pending.port) {
+      // 结果已确定：再兜底回收一次浏览器进程
+      try {
+        this.remoteBrowser?.closeByPort?.(pending.port)
+      } catch {
+        /* ignore */
+      }
+    }
+    return {
+      status: pending.status,
+      provider: pending.provider,
+      url: pending.status === "waiting" ? pending.url : undefined,
+      port: pending.port,
+      accountId: pending.accountId,
+      error: pending.error,
+      hint: pending.hint,
+      expiresAt: pending.expiresAt,
+    }
+  }
+
+  cancelExtraBrowserLogin(id?: ExtraProviderId) {
+    const pending = this.browserLogin
+    if (!pending || (id && pending.provider !== id)) return { status: "idle" as const }
+    if (pending.status === "waiting") this.finishBrowserLogin(pending, "cancelled")
+    return this.extraBrowserLoginState(pending.provider)
   }
 
   // ── Meoo OAuth PKCE 浏览器授权 ────────────────────────────────────────────

@@ -230,3 +230,14 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 - **重试与日志**：通过后适配器重建请求体并重发原请求一次；失败则回退原有 `SERVER` 错误与冷却逻辑。日志统一带 `[captcha-verify]` 前缀，顺序为「检测到人机验证 → 开始自动通过 → 验证通过 → 验证通过，重发原请求 → 原请求已恢复（或失败回退）」，并落盘 `/data/captcha-verify-log.jsonl`（无 Cookie/密钥）。
 - **构建与部署**：在 r9 补丁后先应用 `patch_doubao_captcha_verify.mjs`，再构建镜像（内部执行 `docker/patch-doubao-captcha-verify.mjs` 修改上游 `doubao-adapter.js` 与 `index.js` 的豆包 slots）。运行环境需保留 `DSH_DOUBAO_BROWSER_PATH=/usr/bin/chromium`、`DISPLAY=:99` 与 Xvfb；历史 cURL 格式脏 Cookie 会在首次调用验证码服务时自动清洗并回写凭据。
 - **实测结果**：适配器 `doubaoVerifyChallengeOf()` 对 `710022004+verify` 返回 `{code,scene,subtype,from,logId}`、对普通帧/非 verify 决策返回 `undefined`；真实浏览器流程已完整通过一次（视觉识别 → CDP 拖拽 → 提交 → 弹窗关闭，随后原 Cookie 直接请求豆包 API 正常 200）；生产路由鉴权 `401`、非豆包 `skipped`、网关模型调用均正常。
+
+## 10. 网关联机浏览器登录（2026-12-28）
+
+补丁位于 [`codearts2api/patches/2026-12-28-remote-browser-login/`](../codearts2api/patches/2026-12-28-remote-browser-login/README.md)。
+
+- **根因**：容器化部署下，服务端 `Xvfb` 拉起登录窗口用户看不到；本机 Firefox 打开官方登录页后跳 `127.0.0.1:<port>/callback`，端口在容器内导致无法访问或提交时提示「没有凭据」；已有登录态复用旧会话导致换号失败；DevEco 有专属创建分支直接 `window.open` 返回 URL，不消费 `remoteBrowser` 标记；容器/宿主重启后残留 `/tmp/.X99-lock` 使 Xvfb 起不来。
+- **联机浏览器服务**：`/admin/remote-browser/api` 自动发现容器内所有带 `--remote-debugging-port` 的 Chromium（包括上游 `loginViaBrowser` 窗口），提供会话列表、JPEG 截图、点击、输入、按键、导航、滚动、关闭；请求受管理端鉴权保护，CDP 只绑 `127.0.0.1`。
+- **自动接管**：`/api/jet-hub` 的 `account.create` 对回环回调地址和国内渠道官方登录页改用容器内全新临时 profile 打开，并回写 `remoteBrowser=true` / `remoteBrowserPort`；前端补丁通用分支与 DevEco 专属分支均直接 `startLoginPoll`，不再 `window.open` 本机地址；`login.poll` 完成或 `account.delete` 时回收窗口。
+- **第三方渠道**：WPS 灵犀 / 百度搭子通过联机浏览器登录后自动读取 `Network.getAllCookies`（含 HttpOnly），按必需 Cookie 建号；Meoo 的 OAuth 回调改为容器内 `127.0.0.1:${PORT}/oauth/callback`；均保留手动 Cookie / API Key 兜底。
+- **重启自愈**：`entrypoint.sh` 启动时清理临时 profile，并校验 `/tmp/.X99-lock` 内 PID 是否确为存活 Xvfb，否则删除陈旧锁与 socket 后再启动 Xvfb；容器重启后联机登录仍可用。
+- **实测（r13）**：容器重启后 Xvfb/x11vnc 正常；WPS 灵犀登录页、百度搭子登录弹层、Meoo 阿里云 SSO、Trae 全新登录页、AStudio 网页登录页、CodeArts / LobsterAI / AutoClaw 授权页均可在联机浏览器打开并回收；DevEco 在联机浏览器打开华为账号登录页（容器内 10101 回调已监听）；百智云上游自启窗口可发现、截图与关闭（进程组终止后上游立即失败并清理占位）；WPS/百度搭子模拟 Cookie 注入可进入账号校验，现网百度搭子 Cookie 最小集可过 `/api/dumate/user/info` 鉴权。真实扫码登录建号仍需用户在面板完成一次，本轮未代替用户扫码。

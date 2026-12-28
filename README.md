@@ -27,6 +27,7 @@
 - **第三方渠道扩展（2026-12-28）**：渠道管理页新增 FreeCode（设备流 OAuth + DPoP 直连）、WPS 灵犀（Cookie，14 个模型）、Meoo 秒悟（网页 Cookie / 浏览器 OAuth PKCE / 控制面 Key / 项目服务 AK）、百度搭子（网页 Cookie 或桌面版解密 Cookie），统一走 `/v1/chat/completions` 的 `provider/model` 模型 ID；面板支持单账号/整渠道一键领取、刷新积分与模型目录；自动签到沿用随机 3 时段与「只补失败」规则。百度搭子可跑 `scripts/import-dumate-desktop.mjs` 从桌面版一键导入 Cookie + 真实设备标识/版本，同时领取 PC 端与网页端每日积分；Meoo 网页 Cookie 可走 `/api/mc/entitlement/init` 每日签到并显示积分。同时修复 DevEco 登录：回调改走主服务 `/callback`（宿主已发布端口 18720），不再因容器未映射 10101/34567+ 而在 Firefox 失败。流式适配器为 OpenAI 兼容 SSE 显式设置 120 秒首片/分片超时并透传 `maxTokens`，修复百度搭子和 Meoo 流式调用报 `sse chunk timeout after undefinedms` 的问题。渠道页左侧入口按原生渠道同样的「已打开 / 已关闭」分组与拼音首字母排序（DevEco 与四个第三方渠道一并归位，计数包含在内）；点击后在右侧主内容区以不透明全屏卡片打开，提供「账号管理 / 可用模型」双 Tab、摘要指标、账号卡片与折叠添加表单，不再使用压暗侧栏的右侧抽屉。
 - **验证码辅助**：极验 v4 文字点选识别客户端（`captcha_solver.mjs`）；百智云「点选图形」验证码全自动领取（CDP + 网关视觉模型，`baizhi_auto_claim.mjs`）。
 - **渠道人机验证自动通过（2026-12-28）**：豆包渠道返回 `710022004` 且 `extra.decision.type=verify` 时，不再误当普通限流冷却；适配器调用同进程 `/admin/captcha-verify/api/solve`，复用账号 Cookie 在容器 Chromium 中发送消息触发验证码弹窗，截图后由网关视觉模型判断 3x3 匹配图格，真实拖拽并提交通过验证，随后重建请求重发原请求；日志完整记录 `[captcha-verify] 检测到人机验证 → 自动通过 → 验证通过，重发原请求 → 原请求已恢复`（或失败回退）。自动清洗历史 cURL 格式脏 Cookie 并回写凭据；详细说明见 [`codearts2api/patches/2026-12-28-doubao-captcha-verify/`](codearts2api/patches/2026-12-28-doubao-captcha-verify/README.md)。
+- **网关联机浏览器登录（2026-12-28）**：容器化部署下，各渠道「浏览器登录」统一由网关在容器内用全新临时 profile 打开官方登录页，右下角「网关联机浏览器」面板实时显示画面并支持点击、输入、按键、导航、滚动与关闭；彻底解决原窗口不可见、本机 Firefox 打开 `127.0.0.1` 回调页失败、已有账号复用旧会话导致无法换号、粘贴回调链接提示「没有凭据」以及 DevEco 专属分支仍 `window.open` 本机地址等问题。WPS 灵犀 / 百度搭子登录后自动读取 HttpOnly Cookie 建号（仍保留手动 Cookie 兜底），Meoo OAuth 回调改走容器内地址；容器启动自动清理陈旧 Xvfb 锁，重启后联机浏览器仍可用。手动「+ 新建账号」与第三方渠道「浏览器登录」均自动进入该流程；详细说明见 [`codearts2api/patches/2026-12-28-remote-browser-login/`](codearts2api/patches/2026-12-28-remote-browser-login/README.md)。
 
 ## 目录结构
 
@@ -61,9 +62,14 @@
 │       │   ├── files/                        # 新增模块、vendor 协议实现与渠道面板
 │       │   ├── scripts/import-dumate-desktop.mjs # 百度搭子桌面版 Cookie/设备标识一键导入
 │       │   └── README.md
-│       └── 2026-12-28-doubao-captcha-verify/ # 豆包渠道人机验证自动通过（语义拖拽验证码）
-│           ├── patch_doubao_captcha_verify.mjs # 源码/服务/Dockerfile 应用补丁
-│           ├── files/                        # 验证码服务、管理路由与豆包适配器构建期补丁
+│       ├── 2026-12-28-doubao-captcha-verify/ # 豆包渠道人机验证自动通过（语义拖拽验证码）
+│       │   ├── patch_doubao_captcha_verify.mjs # 源码/服务/Dockerfile 应用补丁
+│       │   ├── files/                        # 验证码服务、管理路由与豆包适配器构建期补丁
+│       │   └── README.md
+│       └── 2026-12-28-remote-browser-login/  # 网关联机浏览器登录（官方登录页远程操作 + 自动回调/绑号）
+│           ├── files/src/modules/remote-browser/ # 会话发现、截图、输入、Cookie 读取
+│           ├── files/web/components/         # 全局联机浏览器悬浮面板
+│           ├── files/docker/                 # 客户端补丁与容器重启自愈入口脚本
 │           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)

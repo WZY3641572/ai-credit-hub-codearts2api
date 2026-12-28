@@ -20,6 +20,7 @@
   - 交互保留：凭据添加、Meoo 浏览器 OAuth + 网页 Cookie / API Key 双入口、FreeCode 设备码登录、单账号/本渠道一键领取、刷新积分、启停、删除与模型列表。
 - `scripts/import-dumate-desktop.mjs`：百度搭子桌面版凭据一键导入脚本，同时支持 `--url`、`--label`、`--admin-key` / `--admin-key-file` / 环境变量 `CODEARTS2API_ADMIN_KEY`。
 - `patch_extra_channels.mjs`：在 `codearts2api-friend` 源码根目录应用补丁（复制新增源码/脚本 + 插入 `server.ts` 注册、`/admin/extra/api` 路由、`/callback` 与 `/oauth/callback`、Dockerfile vendor 复制与 `DEVECO_PUBLIC_CALLBACK_PORT=18720`、DevEco `httpCallback` 与 rail 排序配合、前端挂载）。
+- **2026-12-28 补充：网关联机浏览器登录（随 `2026-12-28-remote-browser-login` 补丁）**：WPS 灵犀、百度搭子新增 `/admin/extra/api/providers/:id/browser/login/{start,poll,cancel}`，在容器内用全新 profile 打开官方登录页，登录后自动读取 `Network.getAllCookies`（含 HttpOnly）并按必需 Cookie 自动建号；Meoo 复用 OAuth PKCE 登录，`redirectUri` 改为容器内 `http://127.0.0.1:${PORT}/oauth/callback`；三个渠道均保留手动 Cookie / API Key 兜底。前端「浏览器登录」推荐区改为调用后端启动/轮询接口并提示在右下角「网关联机浏览器」面板操作。相关实现与容器 Xvfb 启动自愈见 [`2026-12-28-remote-browser-login/`](../2026-12-28-remote-browser-login/README.md)。
 
 ## 使用
 

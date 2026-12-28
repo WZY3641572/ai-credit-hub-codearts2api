@@ -12,24 +12,24 @@ import { createPortal } from "react-dom"
 
 import {
   addExtraAccount,
+  cancelExtraBrowserLogin,
   cancelFreeCodeLogin,
-  cancelMeooLogin,
   claimExtraAccount,
   claimExtraProvider,
   deleteExtraAccount,
   getExtraAccounts,
   getExtraModels,
   getExtraProviders,
+  pollExtraBrowserLogin,
   pollFreeCodeLogin,
-  pollMeooLogin,
   refreshExtraAccount,
+  startExtraBrowserLogin,
   startFreeCodeLogin,
-  startMeooLogin,
   updateExtraAccount,
   updateExtraSettings,
   type ExtraAccount,
+  type ExtraBrowserLoginState,
   type ExtraFreeCodeLoginState,
-  type ExtraMeooLoginState,
   type ExtraModel,
   type ExtraProviderId,
   type ExtraProviderSummary,
@@ -183,7 +183,7 @@ export function ExtraChannels() {
   const [addOpen, setAddOpen] = useState(false)
   const [modelQ, setModelQ] = useState("")
   const [freeLogin, setFreeLogin] = useState<ExtraFreeCodeLoginState | null>(null)
-  const [meooLogin, setMeooLogin] = useState<ExtraMeooLoginState | null>(null)
+  const [browserLogin, setBrowserLogin] = useState<ExtraBrowserLoginState | null>(null)
   const panelHost = useChannelLayoutHost()
   const panelRef = useRef<HTMLDivElement | null>(null)
 
@@ -472,28 +472,34 @@ export function ExtraChannels() {
     return () => window.clearInterval(timer)
   }, [freeLogin?.status, loadProviders, reloadDetail])
 
-  // Meoo 浏览器 OAuth 授权轮询。
+  // 联机浏览器登录轮询（WPS 灵犀 / 百度搭子 / Meoo）：登录窗口内的账号完成登录后后端自动取 Cookie 绑号。
   useEffect(() => {
-    if (!meooLogin || meooLogin.status !== "waiting") return
+    if (!openId || !browserLogin || browserLogin.status !== "waiting") return
+    const providerId = openId
+    let stopped = false
     const timer = window.setInterval(async () => {
       try {
-        const state = await pollMeooLogin()
-        setMeooLogin((prev) => ({ ...(prev ?? {}), ...state }))
+        const state = await pollExtraBrowserLogin(providerId)
+        if (stopped) return
+        setBrowserLogin((prev) => ({ ...(prev ?? {}), ...state }))
         if (state.status === "success") {
-          setNotice({ tone: "ok", text: "Meoo 授权成功，账号已绑定" })
+          setNotice({ tone: "ok", text: `${META[providerId].name} 登录成功，账号已绑定` })
           setLabel("")
           setAddOpen(false)
           void loadProviders()
           reloadDetail()
         } else if (state.status === "error") {
-          setNotice({ tone: "error", text: state.error ?? "Meoo 授权失败" })
+          setNotice({ tone: "error", text: state.error ?? `${META[providerId].name} 登录失败` })
         }
       } catch (error: any) {
-        setNotice({ tone: "error", text: String(error?.message ?? error) })
+        if (!stopped) setNotice({ tone: "error", text: String(error?.message ?? error) })
       }
-    }, 2000)
-    return () => window.clearInterval(timer)
-  }, [meooLogin?.status, loadProviders, reloadDetail])
+    }, 1500)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [openId, browserLogin?.status, loadProviders, reloadDetail])
 
   const summaryOf = useCallback(
     (id: ExtraProviderId) => providers.find((p) => p.id === id),
@@ -513,7 +519,7 @@ export function ExtraChannels() {
     setAddOpen(false)
     setModelQ("")
     setFreeLogin(null)
-    setMeooLogin(null)
+    setBrowserLogin(null)
   }
 
   const refreshAll = () => {
@@ -563,21 +569,29 @@ export function ExtraChannels() {
       .catch((error: any) => setNotice({ tone: "error", text: String(error?.message ?? error) }))
   }
 
-  const onMeooLogin = () => {
+  const onBrowserLogin = () => {
     if (!openId) return
+    const providerId = openId
     void withBusy(async () => {
-      const state = await startMeooLogin(label)
-      setMeooLogin(state)
-      if (state.url) window.open(state.url, "_blank", "noopener,noreferrer")
-      setNotice({ tone: "ok", text: "已打开 Meoo 授权页：在已登录 meoo.com 的浏览器中确认授权，回调后会自动绑定账号" })
+      const state = await startExtraBrowserLogin(providerId, label)
+      setBrowserLogin(state)
+      if (state.status === "error") {
+        setNotice({ tone: "error", text: state.error ?? "打开联机浏览器失败" })
+        return
+      }
+      setNotice({
+        tone: "ok",
+        text: `已在右下角「联机浏览器」打开 ${META[providerId].name} 官方登录页，请在那里完成登录（扫码或手机号），成功后会自动绑定账号。`,
+      })
     })
   }
 
-  const cancelMeooAuth = () => {
-    void cancelMeooLogin()
+  const cancelBrowserAuth = () => {
+    if (!openId) return
+    void cancelExtraBrowserLogin(openId)
       .then((state) => {
-        setMeooLogin(state)
-        setNotice({ tone: "warn", text: "已取消 Meoo 浏览器授权" })
+        setBrowserLogin(state)
+        setNotice({ tone: "warn", text: "已取消联机浏览器登录" })
       })
       .catch((error: any) => setNotice({ tone: "error", text: String(error?.message ?? error) }))
   }
@@ -632,6 +646,47 @@ export function ExtraChannels() {
   const creditSummary = sumCredits(accounts)
   const showAddForm = addOpen || (accounts.length === 0 && !detailLoading)
   const canClaimProvider = openId === "lingxi" || openId === "dumate" || openId === "meoo"
+
+  const browserLoginWaiting = browserLogin?.status === "waiting"
+  const browserLoginBlock = (description: string) => (
+    <div className={styles.oauthBlock}>
+      <div>
+        <strong>浏览器登录（推荐）</strong>
+        <p className={styles.hintLine}>{description}</p>
+      </div>
+      <div className={styles.formRow}>
+        <input
+          className={styles.input}
+          placeholder="账号备注（可选）"
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+        />
+        <button
+          type="button"
+          className="c2a-btn c2a-btn--primary"
+          disabled={busy || browserLoginWaiting}
+          onClick={onBrowserLogin}
+        >
+          {browserLoginWaiting ? "等待登录…" : "浏览器登录"}
+        </button>
+        {browserLoginWaiting ? (
+          <button type="button" className="c2a-btn" onClick={cancelBrowserAuth}>
+            取消登录
+          </button>
+        ) : null}
+      </div>
+      {browserLoginWaiting ? (
+        <div className={styles.loginBox}>
+          <div>
+            登录窗口已在右下角「联机浏览器」打开：在窗口里扫码或输入手机号完成登录，成功后会自动绑定账号并关闭窗口。
+          </div>
+          {browserLogin?.hint ? <div className={styles.muted}>{browserLogin.hint}</div> : null}
+        </div>
+      ) : browserLogin?.status === "error" && browserLogin.error ? (
+        <div className={styles.errorLine}>{browserLogin.error}</div>
+      ) : null}
+    </div>
+  )
 
   return (
     <>
@@ -856,46 +911,7 @@ export function ExtraChannels() {
                           </div>
                         ) : openId === "meoo" ? (
                           <div>
-                            <div className={styles.oauthBlock}>
-                              <div>
-                                <strong>浏览器 OAuth 授权登录（推荐）</strong>
-                                <p className={styles.hintLine}>
-                                  在已登录 meoo.com 的浏览器中确认授权，自动完成绑定，无需手工复制 API Key。
-                                </p>
-                              </div>
-                              <div className={styles.formRow}>
-                                <input
-                                  className={styles.input}
-                                  placeholder="账号备注（可选）"
-                                  value={label}
-                                  onChange={(e) => setLabel(e.target.value)}
-                                />
-                                <button
-                                  type="button"
-                                  className="c2a-btn c2a-btn--primary"
-                                  disabled={busy || meooLogin?.status === "waiting"}
-                                  onClick={onMeooLogin}
-                                >
-                                  {meooLogin?.status === "waiting" ? "等待授权…" : "浏览器授权登录"}
-                                </button>
-                                {meooLogin?.status === "waiting" ? (
-                                  <button type="button" className="c2a-btn" onClick={cancelMeooAuth}>
-                                    取消授权
-                                  </button>
-                                ) : null}
-                              </div>
-                              {meooLogin?.status === "waiting" && meooLogin.url ? (
-                                <div className={styles.loginBox}>
-                                  <div>
-                                    若浏览器没有自动打开，请
-                                    <a className={styles.textLink} href={meooLogin.url} target="_blank" rel="noreferrer">
-                                      手动打开 Meoo 授权页
-                                    </a>
-                                    （{fmtTime(meooLogin.expiresAt)} 前有效）。
-                                  </div>
-                                </div>
-                              ) : null}
-                            </div>
+                            {browserLoginBlock("自动打开 Meoo 官方登录页，在右下角「联机浏览器」完成登录并确认授权，自动完成绑定，无需手工复制 API Key。")}
 
                             <div className={styles.divider} />
 
@@ -923,31 +939,38 @@ export function ExtraChannels() {
                           </div>
                         ) : (
                           <div>
-                            <textarea
-                              className={styles.textarea}
-                              placeholder={
-                                openId === "lingxi"
-                                  ? "粘贴灵犀网页 Cookie（含 kso_sid / wps_sid / uid）"
-                                  : "粘贴 www.dumate.cn 网页 Cookie（含 BDUSS），或运行 scripts/import-dumate-desktop.mjs 导入桌面版 Cookie（含 bce-sessionid 与设备信息，可领 PC 端 300 积分）"
-                              }
-                              value={credential}
-                              onChange={(e) => setCredential(e.target.value)}
-                            />
-                            <div className={styles.formRow}>
-                              <input
-                                className={styles.input}
-                                placeholder="账号备注（可选）"
-                                value={label}
-                                onChange={(e) => setLabel(e.target.value)}
+                            {browserLoginBlock(
+                              openId === "lingxi"
+                                ? "自动打开 WPS 灵犀官方登录页，在右下角「联机浏览器」扫码或输入手机号登录，成功后自动绑定账号，无需手工复制 Cookie。"
+                                : "自动打开百度搭子官方登录页，在右下角「联机浏览器」扫码或输入手机号登录，成功后自动绑定账号，无需手工复制 Cookie。",
+                            )}
+                            <div className={styles.divider} />
+                            <div className={styles.cookieBlock}>
+                              <div className={styles.muted}>
+                                {openId === "lingxi"
+                                  ? "也可以粘贴灵犀网页 Cookie（含 kso_sid / wps_sid / uid）手动添加："
+                                  : "也可以粘贴 www.dumate.cn 网页 Cookie（含 BDUSS），或粘贴桌面版 Cookie（含 bce-sessionid 与设备信息，可领 PC 端 300 积分）手动添加："}
+                              </div>
+                              <textarea
+                                className={styles.textarea}
+                                placeholder={
+                                  openId === "lingxi"
+                                    ? "粘贴灵犀网页 Cookie（含 kso_sid / wps_sid / uid）"
+                                    : "粘贴 www.dumate.cn 网页 Cookie（含 BDUSS），或桌面版 Cookie（含 bce-sessionid 与设备信息）"
+                                }
+                                value={credential}
+                                onChange={(e) => setCredential(e.target.value)}
                               />
-                              <button
-                                type="button"
-                                className="c2a-btn c2a-btn--primary"
-                                disabled={busy || !credential.trim()}
-                                onClick={onAdd}
-                              >
-                                添加并验证
-                              </button>
+                              <div className={styles.formRow}>
+                                <button
+                                  type="button"
+                                  className="c2a-btn c2a-btn--primary"
+                                  disabled={busy || !credential.trim()}
+                                  onClick={onAdd}
+                                >
+                                  添加并验证
+                                </button>
+                              </div>
                             </div>
                           </div>
                         )}

@@ -57,6 +57,17 @@ export interface ExtraMeooLoginState {
   error?: string
 }
 
+export interface ExtraBrowserLoginState {
+  status: "idle" | "waiting" | "success" | "error" | "cancelled"
+  provider?: ExtraProviderId
+  url?: string
+  port?: number
+  expiresAt?: number
+  accountId?: string
+  error?: string
+  hint?: string
+}
+
 const BASE = "/admin/extra/api"
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -126,3 +137,10 @@ export const startMeooLogin = (label = "") =>
   request<ExtraMeooLoginState>("/meoo/login/start", { method: "POST", body: JSON.stringify({ label }) })
 export const pollMeooLogin = () => request<ExtraMeooLoginState>("/meoo/login/poll")
 export const cancelMeooLogin = () => request<ExtraMeooLoginState>("/meoo/login/cancel", { method: "POST", body: "{}" })
+
+export const startExtraBrowserLogin = (id: ExtraProviderId, label = "") =>
+  request<ExtraBrowserLoginState>(`/providers/${id}/browser/login/start`, { method: "POST", body: JSON.stringify({ label }) })
+export const pollExtraBrowserLogin = (id: ExtraProviderId) =>
+  request<ExtraBrowserLoginState>(`/providers/${id}/browser/login/poll`)
+export const cancelExtraBrowserLogin = (id: ExtraProviderId) =>
+  request<ExtraBrowserLoginState>(`/providers/${id}/browser/login/cancel`, { method: "POST", body: "{}" })

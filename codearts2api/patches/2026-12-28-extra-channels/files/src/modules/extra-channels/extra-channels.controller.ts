@@ -184,6 +184,37 @@ export function createExtraChannelsController({ service }: { service: ExtraChann
     }
   })
 
+  // 联机浏览器登录（WPS 灵犀 / 百度搭子 / Meoo）：自动弹服务端登录窗口，登录完成后自动取 Cookie 绑号。
+  router.post("/providers/:id/browser/login/start", async (request, response) => {
+    const id = providerOf(request)
+    if (!id) return sendJson(response, 404, { error: "未知渠道" })
+    try {
+      sendJson(response, 200, await service.startExtraBrowserLogin(id, String(request.body?.label ?? "")))
+    } catch (error) {
+      fail(response, error, 502)
+    }
+  })
+
+  router.get("/providers/:id/browser/login/poll", (request, response) => {
+    const id = providerOf(request)
+    if (!id) return sendJson(response, 404, { error: "未知渠道" })
+    try {
+      sendJson(response, 200, service.extraBrowserLoginState(id))
+    } catch (error) {
+      fail(response, error, 502)
+    }
+  })
+
+  router.post("/providers/:id/browser/login/cancel", (request, response) => {
+    const id = providerOf(request)
+    if (!id) return sendJson(response, 404, { error: "未知渠道" })
+    try {
+      sendJson(response, 200, service.cancelExtraBrowserLogin(id))
+    } catch (error) {
+      fail(response, error)
+    }
+  })
+
   router.get("/checkin/status", async (_request, response) => {
     try {
       sendJson(response, 200, await service.checkinStatus())
