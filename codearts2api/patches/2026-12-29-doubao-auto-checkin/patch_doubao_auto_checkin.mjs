@@ -247,17 +247,15 @@ rpc = rep(
   rpc,
   `                const accounts = await pool.listAccounts(req.provider);
                 // ⚠⚠ **领取前也要按需自愈**`,
-  `                // ${MARK}（2026-12-29）：豆包批量/自动签到只处理启用账号；
+  `                // ${MARK}（2026-12-29）：批量签到包含停用账号（停用只代表不参与推理消耗，不代表停止签到）；
                 // 自动签到补签时可通过 req.accountIds 只传入当天尚未成功的账号。
                 const allAccounts = await pool.listAccounts(req.provider);
                 const requestedAccountIds = Array.isArray(req.accountIds)
                     ? new Set(req.accountIds.filter((id) => typeof id === 'string' && id.length > 0))
                     : null;
-                let accounts = allAccounts;
-                if (req.provider === 'doubao')
-                    accounts = accounts.filter((entry) => entry.enabled !== false);
-                if (requestedAccountIds !== null)
-                    accounts = accounts.filter((entry) => requestedAccountIds.has(entry.id));
+                const accounts = requestedAccountIds === null
+                    ? allAccounts
+                    : allAccounts.filter((entry) => requestedAccountIds.has(entry.id));
                 // ⚠⚠ **领取前也要按需自愈**`,
   'rpc account filter',
 );
