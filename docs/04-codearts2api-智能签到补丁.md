@@ -241,3 +241,12 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 - **第三方渠道**：WPS 灵犀 / 百度搭子通过联机浏览器登录后自动读取 `Network.getAllCookies`（含 HttpOnly），按必需 Cookie 建号；Meoo 的 OAuth 回调改为容器内 `127.0.0.1:${PORT}/oauth/callback`；均保留手动 Cookie / API Key 兜底。
 - **重启自愈**：`entrypoint.sh` 启动时清理临时 profile，并校验 `/tmp/.X99-lock` 内 PID 是否确为存活 Xvfb，否则删除陈旧锁与 socket 后再启动 Xvfb；容器重启后联机登录仍可用。
 - **实测（r13）**：容器重启后 Xvfb/x11vnc 正常；WPS 灵犀登录页、百度搭子登录弹层、Meoo 阿里云 SSO、Trae 全新登录页、AStudio 网页登录页、CodeArts / LobsterAI / AutoClaw 授权页均可在联机浏览器打开并回收；DevEco 在联机浏览器打开华为账号登录页（容器内 10101 回调已监听）；百智云上游自启窗口可发现、截图与关闭（进程组终止后上游立即失败并清理占位）；WPS/百度搭子模拟 Cookie 注入可进入账号校验，现网百度搭子 Cookie 最小集可过 `/api/dumate/user/info` 鉴权。真实扫码登录建号仍需用户在面板完成一次，本轮未代替用户扫码。
+
+## 11. 豆包工作每日签到（2026-12-29）
+
+补丁位于 [`codearts2api/patches/2026-12-29-doubao-work-checkin/`](../codearts2api/patches/2026-12-29-doubao-work-checkin/README.md)。
+
+- **根因**：旧实现先查工作区活动、再用纯 HTTP `item/reward/claim` 提交，未签到账号返回 `710010702` / `biz_error.code=3`，旧流程据此误判必须依赖客户端 `biz_params` 签名。GitHub [`tututashu/doubao-auto-checkin`](https://github.com/tututashu/doubao-auto-checkin) 表明活动页只校验 `navigator.userAgent` 是否含 `/SamanthaDoubao/`；用电脑版同款 UA 打开 `https://www.doubao.com/pc/agent-explore` 并真实点击「立即签到」即可走官方前端请求完成。
+- **实现**：`docker/patches/doubao-work-claim.mjs` 保留 `launch / v3/detail` 只读快路径（已签直接返回）；未签时用 Node 24 内置 `WebSocket` + CDP 启动容器内独立临时 headless Chromium，注入该账号 Cookie（内存中还原历史 `%^` 转义污染），打开官方活动页，定位 `[data-reward-code="daily_signin"] button` 并派发真实鼠标点击，确认按钮消失或出现成功文案后返回 `claimed`；完成后回收进程组与临时 profile，失败如实返回。
+- **接线**：`docker/patch-doubao-provider-claim.mjs` 保持把上游 `provider-credits.js` 的 `doubao.claim` 指向 `/app/patches/doubao-work-claim.mjs`；镜像需带 Chromium（`DSH_DOUBAO_BROWSER_PATH=/usr/bin/chromium`）与 Node 24。
+- **实测（r14）**：受控测试账号在活动页从「累计获得额度 0 点」点击签到后变为「签到成功 / 累计 200 点」，刷新平台余额新增当日额度；切换生产 r14 后 `credits.claimAll {provider:"doubao"}` 返回已签 `already-claimed`（快路径，不启动浏览器），`/data/jet-hub/checkin-log.jsonl` 写入成功日志，`/healthz=200`；旧 r13 容器保留用于回滚。

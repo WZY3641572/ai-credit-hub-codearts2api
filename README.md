@@ -28,6 +28,7 @@
 - **验证码辅助**：极验 v4 文字点选识别客户端（`captcha_solver.mjs`）；百智云「点选图形」验证码全自动领取（CDP + 网关视觉模型，`baizhi_auto_claim.mjs`）。
 - **渠道人机验证自动通过（2026-12-28）**：豆包渠道返回 `710022004` 且 `extra.decision.type=verify` 时，不再误当普通限流冷却；适配器调用同进程 `/admin/captcha-verify/api/solve`，复用账号 Cookie 在容器 Chromium 中发送消息触发验证码弹窗，截图后由网关视觉模型判断 3x3 匹配图格，真实拖拽并提交通过验证，随后重建请求重发原请求；日志完整记录 `[captcha-verify] 检测到人机验证 → 自动通过 → 验证通过，重发原请求 → 原请求已恢复`（或失败回退）。自动清洗历史 cURL 格式脏 Cookie 并回写凭据；详细说明见 [`codearts2api/patches/2026-12-28-doubao-captcha-verify/`](codearts2api/patches/2026-12-28-doubao-captcha-verify/README.md)。
 - **网关联机浏览器登录（2026-12-28）**：容器化部署下，各渠道「浏览器登录」统一由网关在容器内用全新临时 profile 打开官方登录页，右下角「网关联机浏览器」面板实时显示画面并支持点击、输入、按键、导航、滚动与关闭；彻底解决原窗口不可见、本机 Firefox 打开 `127.0.0.1` 回调页失败、已有账号复用旧会话导致无法换号、粘贴回调链接提示「没有凭据」以及 DevEco 专属分支仍 `window.open` 本机地址等问题。WPS 灵犀 / 百度搭子登录后自动读取 HttpOnly Cookie 建号（仍保留手动 Cookie 兜底），Meoo OAuth 回调改走容器内地址；容器启动自动清理陈旧 Xvfb 锁，重启后联机浏览器仍可用。手动「+ 新建账号」与第三方渠道「浏览器登录」均自动进入该流程；详细说明见 [`codearts2api/patches/2026-12-28-remote-browser-login/`](codearts2api/patches/2026-12-28-remote-browser-login/README.md)。
+- **豆包工作每日签到（2026-12-29）**：参考 GitHub [`tututashu/doubao-auto-checkin`](https://github.com/tututashu/doubao-auto-checkin) 的发现，豆包工作签到不再依赖所谓的客户端 `biz_params` 签名：先用工作区 `launch / v3/detail` 只读判断是否已签，未签时在容器内启动独立临时 headless Chromium，使用含 `SamanthaDoubao/2.33.3` 的电脑版 UA 打开官方活动页 `https://www.doubao.com/pc/agent-explore`，注入账号 Cookie 后真实点击「立即签到」，确认按钮消失或出现成功文案才记为已领；浏览器进程与临时 profile 自动回收，失败如实返回。详细说明见 [`codearts2api/patches/2026-12-29-doubao-work-checkin/`](codearts2api/patches/2026-12-29-doubao-work-checkin/README.md)。
 
 ## 目录结构
 
@@ -66,10 +67,14 @@
 │       │   ├── patch_doubao_captcha_verify.mjs # 源码/服务/Dockerfile 应用补丁
 │       │   ├── files/                        # 验证码服务、管理路由与豆包适配器构建期补丁
 │       │   └── README.md
-│       └── 2026-12-28-remote-browser-login/  # 网关联机浏览器登录（官方登录页远程操作 + 自动回调/绑号）
-│           ├── files/src/modules/remote-browser/ # 会话发现、截图、输入、Cookie 读取
-│           ├── files/web/components/         # 全局联机浏览器悬浮面板
-│           ├── files/docker/                 # 客户端补丁与容器重启自愈入口脚本
+│       ├── 2026-12-28-remote-browser-login/  # 网关联机浏览器登录（官方登录页远程操作 + 自动回调/绑号）
+│       │   ├── files/src/modules/remote-browser/ # 会话发现、截图、输入、Cookie 读取
+│       │   ├── files/web/components/         # 全局联机浏览器悬浮面板
+│       │   ├── files/docker/                 # 客户端补丁与容器重启自愈入口脚本
+│       │   └── README.md
+│       └── 2026-12-29-doubao-work-checkin/   # 豆包工作每日签到（官方活动页客户端 UA 真实点击）
+│           ├── files/docker/patches/doubao-work-claim.mjs # 工作区快路径 + CDP 浏览器签到
+│           ├── files/docker/patch-doubao-provider-claim.mjs # provider-credits 接线补丁
 │           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)
@@ -112,6 +117,7 @@ docker exec codearts2api cat /data/admin-key
 - 打「会话复用 + slots 轮询」补丁（豆包不批量新建对话、monkeycode/qurwork/baizhi 多账号轮换）：`docs/04` 第 2.6 节。
 - 打「聚合路由容错」补丁（429/403 分级冷却、指数退避、豆包全账号冷却快速失败）：`docs/04` 第 2.7 节。
 - 打「第三方渠道扩展 + DevEco 回调修复」补丁（FreeCode / WPS 灵犀 / Meoo 秒悟 / 百度搭子）：`docs/04` 第 2.8 节。
+- 豆包工作签到（官方活动页客户端 UA 真实点击，替代 `biz_params` 旧流程）：`docs/04` 第 11 节。
 - 写入随机 3 时段时刻表：
 
   ```bash
