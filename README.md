@@ -32,6 +32,8 @@
 - **豆包批量/自动签到逐账号补签（2026-12-29）**：豆包 `credits.claimAll` 保留全量账号（**包含停用账号**：停用只代表不参与推理消耗，不代表停止签到，全部渠道同一语义）；自动签到新增 `providerAccountProgress` 逐账号进度，首次全量、第二次与第三次只对当天尚未签到成功的账号传入 `accountIds` 补签，已成功账号直接跳过、不再重复调用；豆包部分失败不在本时段内反复退避重试，等待下一时段只补失败账号；次日自动清空进度重新全量签到。详细说明见 [`codearts2api/patches/2026-12-29-doubao-auto-checkin/`](codearts2api/patches/2026-12-29-doubao-auto-checkin/README.md)。
 - **WorkBuddy 成长中心补全并并入每日自动签到（2026-12-29）**：参考 GitHub [`88lin/workbuddy-auto-signin`](https://github.com/88lin/workbuddy-auto-signin)，为国内 WorkBuddy（`buddy`）补齐成长中心成长计划任务之外的猫猫旅行（状态查询、到家领奖、能量开猫猫盲盒、每日派猫猫出行）、活动页任务领奖与补偿积分领取；自动签到对 `buddy` 传入 `runTasks: true`，使成长中心随每日自动签到（含第二、三次失败账号补签）一起执行。仅领取账号已完成或已开放且幂等的奖励，不伪造任务进度；「尚未领养猫猫」「能量不足」等业务提示不计为凭据失效。实测生产 9 个 `buddy` 账号全部通过，2 个账号成功派猫猫出行、1 个开盲盒、1 个领养 Buddy、1 个抽奖。详细说明见 [`codearts2api/patches/2026-12-29-workbuddy-growth-extra/`](codearts2api/patches/2026-12-29-workbuddy-growth-extra/README.md)。
 
+- **WorkBuddy-Daily 额外流水线与上游更新提示（2026-12-29）**：继续参考 GitHub [`L0NE-6/WorkBuddy-Daily`](https://github.com/L0NE-6/WorkBuddy-Daily)（基线 main `f427739` / v69），把活动页任务（星巴克协作 / 记者节福利及 banner 发现活动）从「只领已完成」升级为 `viewed` + 小程序/专家/技能/桌面/App 事件推进度 + 轮询落库 + 回读 `claimed_at` 领奖，遇到 `code=12331`（活动已结束/未开始）直接跳过；补齐 `skill_share`（真实创建技能分享渠道 + 事件上报 + 领奖）与 `Buddy_APP_Click`（体验「发现应用」，修复既有 Buddy 五连 `isFirstPage` 应为布尔 `true`、桌面指纹升级 5.12.3 解决 HTTP 400 / 版本门槛不计数）；新增 `workbuddy.upstreamUpdate` RPC 与渠道页顶部「WorkBuddy 上游有更新」提示（6 小时缓存、失败静默降级）。实测 9 个国内 WorkBuddy 账号 0 失败，符合前置条件的账号已自动领取 `Buddy_APP_Click` +50 积分 +5 能量；国际版 2 个账号当日签到与连登活跃正常。详细说明见 [`codearts2api/patches/2026-12-29-workbuddy-daily-extra/`](codearts2api/patches/2026-12-29-workbuddy-daily-extra/README.md)。
+
 ## 目录结构
 
 ```
@@ -81,8 +83,12 @@
 │       ├── 2026-12-29-doubao-auto-checkin/   # 豆包批量/自动签到逐账号补签
 │       │   ├── patch_doubao_auto_checkin.mjs # 停用账号照常签到 + accountIds 补签 + 逐账号进度
 │       │   └── README.md
-│       └── 2026-12-29-workbuddy-growth-extra/ # WorkBuddy 成长中心（猫猫旅行/活动领奖/补偿）并入自动签到
-│           ├── patch_workbuddy_growth.mjs    # buddy-growth 补全 + 自动签到 runTasks:true
+│       ├── 2026-12-29-workbuddy-growth-extra/ # WorkBuddy 成长中心（猫猫旅行/活动领奖/补偿）并入自动签到
+│       │   ├── patch_workbuddy_growth.mjs    # buddy-growth 补全 + 自动签到 runTasks:true
+│       │   └── README.md
+│       └── 2026-12-29-workbuddy-daily-extra/  # WorkBuddy-Daily v69 活动/技能分享/发现应用 + 上游更新提示
+│           ├── patch_workbuddy_daily_extra.mjs
+│           ├── web/WorkBuddyUpdateNotice.tsx
 │           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)
