@@ -259,3 +259,14 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 - **改法**：`credits.claimAll` 保持全量账号（含停用账号，不按 `enabled` 过滤，全渠道统一语义），并新增可选 `accountIds` 精确选择账号；`auto-checkin.js` 新增 `providerAccountProgress` 记录每个渠道当天 `{ date, pending[] }`，首次全量领取后把未成功（`failed` / `inactive` / `coversToday:false`）的账号写入 `pending`，第二/三次自动签到只以 `{ accountIds: pending }` 调用豆包补签，全部成功后后续时段直接显示「今日已领，无需补签」，次日自动清空进度。部分失败不会在同一次时段内反复拉起浏览器，等待下一时段补签。
 - **接线**：`Dockerfile` 在智能签到补丁后执行 `patches/2026-12-29-doubao-auto-checkin/patch_doubao_auto_checkin.mjs "$HUBLIB/auto-checkin.js" "$HUBLIB/jet-hub-rpc.js"`；`auto-checkin` 的 `deps.claim` 透传 `{ accountIds }`。
 - **实测（r16）**：Node 契约单测覆盖「首轮 1 成功 + 1 失败 → 第二轮只传失败账号」「首轮全成功 → 二三轮不调用」「连续失败 → 二三轮都只重试失败账号」「账号消失自动清理 pending」全部通过；生产 `credits.claimAll {provider:"doubao"}` 返回全部 3 个账号（含停用账号，2 已领 + 1 停用账号真实尝试并如实报上游失败），带 `accountIds` 只返回指定账号 1 条结果；`auto-checkin.json` 已落盘 `providerAccountProgress`，`/healthz=200`；旧 r15 容器保留用于回滚。
+
+## 13. WorkBuddy 成长中心补全并并入每日自动签到（2026-12-29）
+
+补丁位于 [`codearts2api/patches/2026-12-29-workbuddy-growth-extra/`](../codearts2api/patches/2026-12-29-workbuddy-growth-extra/README.md)。
+
+- **背景**：国内 WorkBuddy（平台 provider `buddy`）的成长中心除每日签到、连登抽奖/兑换与等级礼包外，还包含「成长计划任务 / 派猫猫出行 / 每天客户端对话（保活跃）/ 活动页任务领奖 / 兑换领取奖励 / 补偿积分」。上游原有 `buddy-growth.js` 没接猫猫旅行模块，也没有活动页任务与补偿积分；自动签到调用 `credits.claimAll` 未传 `runTasks: true`，成长中心只在手动一键领取时运行。
+- **参考**：GitHub [`88lin/workbuddy-auto-signin`](https://github.com/88lin/workbuddy-auto-signin)。
+- **改法**：`patch_workbuddy_growth.mjs` 在 `buddy-growth.js` 的 `collectBuddyGrowth` 尾部并入 `collectBuddyGrowthDailyExtras`：按序执行猫猫旅行状态查询 → 到家领奖（`record_id`，领取成功才置 idle）→ 能量开猫猫盲盒（仅 idle）→ 派猫猫出行（idle 且未达上限时取 `/buddy/travel/config` 首个地点）→ 补偿积分状态/领取 → 从官方 banner 与默认活动码发现活动并领取已完成未入账的 `/portal/activity/tasks` 任务；旅行端点兼容 `/v2/activity/growth/...` 与 `/activity/growth/...` 两个基路径。「尚未领养猫猫」「能量不足」「无未领取旅行」等业务状态不判为凭据失效。`jet-hub-rpc.js` 自动签到的 `claim` 回调对 `provider === 'buddy'` 注入 `runTasks: true`，使成长中心随每日自动签到（含第二、三次失败账号补签）一起执行。
+- **接线**：`Dockerfile` 在豆包补签补丁之后执行 `patches/2026-12-29-workbuddy-growth-extra/patch_workbuddy_growth.mjs "$HUBLIB/buddy-growth.js" "$HUBLIB/jet-hub-rpc.js"`。
+- **实测（r18）**：生产全部 9 个 `buddy` 账号执行 `credits.claimAll {provider:"buddy", runTasks:true}` 均返回 `ok=true`、无失败与凭据失效误判；全部发送保活跃消息，3 个账号领养首个 Buddy、2 个成功派猫猫出行、1 个能量开猫猫盲盒 ×1、1 个抽奖 1 次；未领养账号正常记录「尚未领养猫猫，跳过出行」。活动任务与补偿积分无待领条目时静默跳过。镜像 `codearts2api:friend-merged-r18` 运行 `/healthz=200`，r17/r16 容器保留用于回滚。
+- **其它渠道审计**：现有 `provider-credits.js` 中除 `trae`（签到后抽奖，已接 `afterClaimNote`）、`buddy`（成长中心，本次补全并接入自动签到）与 `workbuddy` 国际版（活跃上报，已接 `afterClaimNote`）外，其余已登录渠道的签到接口已覆盖各自每日奖励；当前失败账号为登录态/账号状态问题（CodeArts `security token expired`、MiniMax `invalid access token`、Magicrew HTTP 403、LobsterAI 账号受限），对应登录入口仍保留在渠道面板，重新登录后即可自动参与后续签到与成长中心领取。

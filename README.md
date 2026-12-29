@@ -30,6 +30,7 @@
 - **网关联机浏览器登录（2026-12-28）**：容器化部署下，各渠道「浏览器登录」统一由网关在容器内用全新临时 profile 打开官方登录页，右下角「网关联机浏览器」面板实时显示画面并支持点击、输入、按键、导航、滚动与关闭；彻底解决原窗口不可见、本机 Firefox 打开 `127.0.0.1` 回调页失败、已有账号复用旧会话导致无法换号、粘贴回调链接提示「没有凭据」以及 DevEco 专属分支仍 `window.open` 本机地址等问题。WPS 灵犀 / 百度搭子登录后自动读取 HttpOnly Cookie 建号（仍保留手动 Cookie 兜底），Meoo OAuth 回调改走容器内地址；容器启动自动清理陈旧 Xvfb 锁，重启后联机浏览器仍可用。手动「+ 新建账号」与第三方渠道「浏览器登录」均自动进入该流程；详细说明见 [`codearts2api/patches/2026-12-28-remote-browser-login/`](codearts2api/patches/2026-12-28-remote-browser-login/README.md)。
 - **豆包工作每日签到（2026-12-29）**：参考 GitHub [`tututashu/doubao-auto-checkin`](https://github.com/tututashu/doubao-auto-checkin) 的发现，豆包工作签到不再依赖所谓的客户端 `biz_params` 签名：先用工作区 `launch / v3/detail` 只读判断是否已签，未签时在容器内启动独立临时 headless Chromium，使用含 `SamanthaDoubao/2.33.3` 的电脑版 UA 打开官方活动页 `https://www.doubao.com/pc/agent-explore`，注入账号 Cookie 后真实点击「立即签到」，确认按钮消失或出现成功文案才记为已领；浏览器进程与临时 profile 自动回收，失败如实返回。详细说明见 [`codearts2api/patches/2026-12-29-doubao-work-checkin/`](codearts2api/patches/2026-12-29-doubao-work-checkin/README.md)。
 - **豆包批量/自动签到逐账号补签（2026-12-29）**：豆包 `credits.claimAll` 保留全量账号（**包含停用账号**：停用只代表不参与推理消耗，不代表停止签到，全部渠道同一语义）；自动签到新增 `providerAccountProgress` 逐账号进度，首次全量、第二次与第三次只对当天尚未签到成功的账号传入 `accountIds` 补签，已成功账号直接跳过、不再重复调用；豆包部分失败不在本时段内反复退避重试，等待下一时段只补失败账号；次日自动清空进度重新全量签到。详细说明见 [`codearts2api/patches/2026-12-29-doubao-auto-checkin/`](codearts2api/patches/2026-12-29-doubao-auto-checkin/README.md)。
+- **WorkBuddy 成长中心补全并并入每日自动签到（2026-12-29）**：参考 GitHub [`88lin/workbuddy-auto-signin`](https://github.com/88lin/workbuddy-auto-signin)，为国内 WorkBuddy（`buddy`）补齐成长中心成长计划任务之外的猫猫旅行（状态查询、到家领奖、能量开猫猫盲盒、每日派猫猫出行）、活动页任务领奖与补偿积分领取；自动签到对 `buddy` 传入 `runTasks: true`，使成长中心随每日自动签到（含第二、三次失败账号补签）一起执行。仅领取账号已完成或已开放且幂等的奖励，不伪造任务进度；「尚未领养猫猫」「能量不足」等业务提示不计为凭据失效。实测生产 9 个 `buddy` 账号全部通过，2 个账号成功派猫猫出行、1 个开盲盒、1 个领养 Buddy、1 个抽奖。详细说明见 [`codearts2api/patches/2026-12-29-workbuddy-growth-extra/`](codearts2api/patches/2026-12-29-workbuddy-growth-extra/README.md)。
 
 ## 目录结构
 
@@ -77,8 +78,11 @@
 │       │   ├── files/docker/patches/doubao-work-claim.mjs # 工作区快路径 + CDP 浏览器签到
 │       │   ├── files/docker/patch-doubao-provider-claim.mjs # provider-credits 接线补丁
 │       │   └── README.md
-│       └── 2026-12-29-doubao-auto-checkin/   # 豆包批量/自动签到逐账号补签
-│           ├── patch_doubao_auto_checkin.mjs # 停用过滤 + accountIds 补签 + 逐账号进度
+│       ├── 2026-12-29-doubao-auto-checkin/   # 豆包批量/自动签到逐账号补签
+│       │   ├── patch_doubao_auto_checkin.mjs # 停用账号照常签到 + accountIds 补签 + 逐账号进度
+│       │   └── README.md
+│       └── 2026-12-29-workbuddy-growth-extra/ # WorkBuddy 成长中心（猫猫旅行/活动领奖/补偿）并入自动签到
+│           ├── patch_workbuddy_growth.mjs    # buddy-growth 补全 + 自动签到 runTasks:true
 │           └── README.md
 ├── deploy/
 │   ├── docker-compose.yml                # aihub-new-api(18700) + aihub-hub(18710)
@@ -123,6 +127,7 @@ docker exec codearts2api cat /data/admin-key
 - 打「第三方渠道扩展 + DevEco 回调修复」补丁（FreeCode / WPS 灵犀 / Meoo 秒悟 / 百度搭子）：`docs/04` 第 2.8 节。
 - 豆包工作签到（官方活动页客户端 UA 真实点击，替代 `biz_params` 旧流程）：`docs/04` 第 11 节。
 - 豆包批量/自动签到逐账号补签（停用过滤 + 第二次、第三次只补当天未成功账号）：`docs/04` 第 12 节。
+- WorkBuddy 成长中心补全并并入自动签到（猫猫旅行/派猫猫出行/活动任务领奖/补偿积分）：`docs/04` 第 13 节。
 - 写入随机 3 时段时刻表：
 
   ```bash
