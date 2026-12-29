@@ -250,3 +250,12 @@ CODEARTS_ADMIN_KEY=... node scripts/rpc_call.mjs credits.balances '{"provider":"
 - **实现**：`docker/patches/doubao-work-claim.mjs` 保留 `launch / v3/detail` 只读快路径（已签直接返回）；未签时用 Node 24 内置 `WebSocket` + CDP 启动容器内独立临时 headless Chromium，注入该账号 Cookie（内存中还原历史 `%^` 转义污染），打开官方活动页，定位 `[data-reward-code="daily_signin"] button` 并派发真实鼠标点击，确认按钮消失或出现成功文案后返回 `claimed`；完成后回收进程组与临时 profile，失败如实返回。
 - **接线**：`docker/patch-doubao-provider-claim.mjs` 保持把上游 `provider-credits.js` 的 `doubao.claim` 指向 `/app/patches/doubao-work-claim.mjs`；镜像需带 Chromium（`DSH_DOUBAO_BROWSER_PATH=/usr/bin/chromium`）与 Node 24。
 - **实测（r14）**：受控测试账号在活动页从「累计获得额度 0 点」点击签到后变为「签到成功 / 累计 200 点」，刷新平台余额新增当日额度；切换生产 r14 后 `credits.claimAll {provider:"doubao"}` 返回已签 `already-claimed`（快路径，不启动浏览器），`/data/jet-hub/checkin-log.jsonl` 写入成功日志，`/healthz=200`；旧 r13 容器保留用于回滚。
+
+## 12. 豆包批量/自动签到逐账号补签（2026-12-29）
+
+补丁位于 [`codearts2api/patches/2026-12-29-doubao-auto-checkin/`](../codearts2api/patches/2026-12-29-doubao-auto-checkin/README.md)。
+
+- **问题**：豆包批量签到会把停用账号也算进结果，导致「1 个失败」；自动签到的「今日已领跳过」原先是渠道级水位线，只要豆包有一个账号成功，其它失败账号不会在第二/三次时段补签。
+- **改法**：`credits.claimAll` 对 `doubao` 只保留启用账号，并新增可选 `accountIds` 精确选择账号；`auto-checkin.js` 新增 `providerAccountProgress` 记录每个渠道当天 `{ date, pending[] }`，首次全量领取后把未成功（`failed` / `inactive` / `coversToday:false`）的账号写入 `pending`，第二/三次自动签到只以 `{ accountIds: pending }` 调用豆包补签，全部成功后后续时段直接显示「今日已领，无需补签」，次日自动清空进度。部分失败不会在同一次时段内反复拉起浏览器，等待下一时段补签。
+- **接线**：`Dockerfile` 在智能签到补丁后执行 `patches/2026-12-29-doubao-auto-checkin/patch_doubao_auto_checkin.mjs "$HUBLIB/auto-checkin.js" "$HUBLIB/jet-hub-rpc.js"`；`auto-checkin` 的 `deps.claim` 透传 `{ accountIds }`。
+- **实测（r15）**：Node 契约单测覆盖「首轮 1 成功 + 1 失败 → 第二轮只传失败账号」「首轮全成功 → 二三轮不调用」「连续失败 → 二三轮都只重试失败账号」「账号消失自动清理 pending」全部通过；生产 `credits.claimAll {provider:"doubao"}` 返回 `alreadyClaimed:2, failed:0`（仅启用账号），带 `accountIds` 只返回指定账号 1 条结果；`auto-checkin.json` 已落盘 `providerAccountProgress`，`/healthz=200`；旧 r14 容器保留用于回滚。
